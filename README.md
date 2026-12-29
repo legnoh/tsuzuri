@@ -1,0 +1,29 @@
+# ScanToShelf
+
+ScanToShelfは、USB接続したScanSnap iX110で連続スキャンし、原稿を検索可能なPDFにまとめるmacOSアプリです。OCRで読み取った日付や件名をファイル名に使い、iCloud Driveの「書類」から保存先を提案します。Apple Intelligenceが利用できるMacでは、オンデバイスモデルも提案に使います。
+
+## インストール
+
+```sh
+brew install --cask legnoh/etc/scantoshelf
+```
+
+Apple Silicon搭載MacとmacOS 13以降が必要です。Homebrewはスキャンに必要な `sane-backends` もインストールします。Apple Intelligenceによる提案にはmacOS 26以降と利用可能なオンデバイスモデルが必要です。PDFのOCRにはmacOSのVisionを使います。
+
+GitHub ReleasesからZIPを取得して手動でもインストールできます。その場合は `brew install sane-backends` を別途実行してください。
+
+## 使い方
+
+1. ScanSnap Homeを終了し、iX110をUSBでつないで給紙カバーを開けます。
+2. ScanToShelfで「スキャン開始」を押し、原稿を1枚ずつ差し込みます。
+3. 「スキャン停止」を押し、「保存(PDF)」からファイル名と保存先を確認します。
+
+## ビルド
+
+Apple Silicon搭載Mac、macOS 26以降のSDKを提供するXcodeまたはCommand Line Tools、Python 3が必要です。
+
+```sh
+./scripts/build.zsh
+```
+
+`dist/` にアドホック署名付きのZIPを生成します。スキャンにはHomebrew版SANEを使います。
