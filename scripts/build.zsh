@@ -45,8 +45,18 @@ cp -X "$project/Resources/Info.plist" "$bundle/Contents/"
 cp -X "$project"/Resources/sane/*.conf "$bundle/Contents/Resources/sane/"
 swiftc -module-cache-path "$stage/module-cache" -target arm64-apple-macos13.0 -parse-as-library -O \
     "$project/Sources/ScanToShelf.swift" -o "$bundle/Contents/MacOS/iX110Scan"
+sane_prefix="$(brew --prefix sane-backends)"
+sane_library="$sane_prefix/lib/libsane.1.dylib"
+button_monitor="$bundle/Contents/MacOS/ScanButtonMonitor"
+clang -arch arm64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror \
+    -I"$sane_prefix/include" "$project/Sources/ScanButtonMonitor.c" "$sane_library" -o "$button_monitor"
+sane_install_name="$(otool -D "$sane_library" | tail -n 1)"
+if [[ "$sane_install_name" != "$sane_library" ]]; then
+    install_name_tool -change "$sane_install_name" "$sane_library" "$button_monitor"
+fi
+codesign --force --sign - "$button_monitor"
 codesign --force --sign - "$bundle"
-codesign --verify --strict "$bundle"
+codesign --verify --deep --strict "$bundle"
 file "$bundle/Contents/Resources/AppIcon.icns"
 ditto -c -k --norsrc --keepParent "$bundle" "$stage/Tsuzuri.zip"
 unzip -tq "$stage/Tsuzuri.zip"

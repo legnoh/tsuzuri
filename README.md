@@ -15,12 +15,12 @@ GitHub ReleasesからZIPを取得して手動でもインストールできま�
 ## 使い方
 
 1. ScanSnap Homeを終了し、iX110をUSBでつないで給紙カバーを開けます。
-2. Tsuzuriで「スキャン開始」を押し、原稿を1枚ずつ差し込みます。
+2. Tsuzuriを開いた状態で、iX110本体のScanボタンかアプリの「スキャン開始」を押し、原稿を1枚ずつ差し込みます。
 3. 「スキャン停止」を押し、「保存(PDF)」からファイル名と保存先を確認します。
 
 ## ビルド
 
-Apple Silicon搭載Mac、macOS 26以降のSDKを提供するXcodeまたはCommand Line Tools、Python 3が必要です。
+Apple Silicon搭載Mac、macOS 26以降のSDKを提供するXcodeまたはCommand Line Tools、Python 3、Homebrew版の `sane-backends` が必要です。
 
 ```sh
 ./scripts/build.zsh

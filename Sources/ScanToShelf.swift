@@ -677,6 +677,57 @@ struct DocumentFolders {
     }
 }
 
+@MainActor
+final class ScannerButtonMonitor {
+    let events: AsyncStream<String>
+    let finished: Task<Void, Never>
+    private var stopSignal: FileHandle?
+
+    init() throws {
+        guard let resources = Bundle.main.resourceURL,
+              let executable = Bundle.main.executableURL?.deletingLastPathComponent()
+                .appendingPathComponent("ScanButtonMonitor") else {
+            throw ScanFailure(message: "本体ボタンの監視プログラムが見つかりません。")
+        }
+
+        let input = Pipe()
+        let output = Pipe()
+        let process = Process()
+        process.executableURL = executable
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.environment = ProcessInfo.processInfo.environment.merging(
+            ["SANE_CONFIG_DIR": resources.appendingPathComponent("sane").path], uniquingKeysWith: { _, value in value }
+        )
+        try process.run()
+
+        stopSignal = input.fileHandleForWriting
+        let stream = AsyncStream<String>.makeStream()
+        events = stream.stream
+        let reader = output.fileHandleForReading
+        finished = Task.detached(priority: .utility) {
+            var pending = Data()
+            while true {
+                let chunk = reader.availableData
+                guard !chunk.isEmpty else { break }
+                pending.append(chunk)
+                while let end = pending.firstIndex(of: 10) {
+                    stream.continuation.yield(String(decoding: pending[..<end], as: UTF8.self))
+                    pending.removeSubrange(...end)
+                }
+            }
+            process.waitUntilExit()
+            stream.continuation.finish()
+        }
+    }
+
+    func stop() {
+        try? stopSignal?.close()
+        stopSignal = nil
+    }
+}
+
 enum ConnectionStatus {
     case unchecked, checking, ready, failed
 
@@ -715,7 +766,7 @@ final class ScanState: ObservableObject {
 
     @Published var connection: ConnectionStatus = .unchecked
     var connectionError: String?
-    var connectionCheck: Task<Bool, Error>?
+    var buttonMonitor: ScannerButtonMonitor?
     @Published var busy = false
     @Published var continuous = false
     @Published var preparingScan = false
@@ -747,7 +798,7 @@ struct ScanView: View {
                         .disabled(state.preparingScan)
                 }
             }
-            Text("「スキャン開始」を押して、原稿を1枚ずつ差し込んでください。")
+            Text("本体のScanボタンか「スキャン開始」を押して、原稿を1枚ずつ差し込んでください。")
                 .foregroundStyle(.secondary)
             Text("読み取り済み  \(state.pages.count) ページ")
                 .monospacedDigit()
@@ -784,9 +835,9 @@ struct ScanView: View {
         }
         .task { @MainActor in
             while !Task.isCancelled {
-                await checkConnection()
+                await watchScannerButton()
                 do {
-                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    try await Task.sleep(nanoseconds: state.busy ? 350_000_000 : 5_000_000_000)
                 } catch {
                     return
                 }
@@ -805,26 +856,51 @@ struct ScanView: View {
     }
 
     @MainActor
-    private func checkConnection() async {
-        guard !state.busy, state.connectionCheck == nil else { return }
+    private func watchScannerButton() async {
+        guard !state.busy, state.buttonMonitor == nil else { return }
         if state.connection == .unchecked { state.connection = .checking }
 
-        let check = Task.detached(priority: .utility) {
-            try Scanner.paperIsLoaded(attempts: 1)
+        let monitor: ScannerButtonMonitor
+        do {
+            monitor = try ScannerButtonMonitor()
+        } catch {
+            updateConnection(.failed, error: error.localizedDescription)
+            return
         }
-        state.connectionCheck = check
-        defer { state.connectionCheck = nil }
+        state.buttonMonitor = monitor
 
-        let result = await check.result
-        guard !state.continuous else { return }
-        switch result {
-        case .success:
-            state.connectionError = nil
-            if state.connection != .ready { state.connection = .ready }
-        case .failure(let error):
-            state.connectionError = error.localizedDescription
-            if state.connection != .failed { state.connection = .failed }
+        var pressed = false
+        var unsupported = false
+        var failure: String?
+        for await event in monitor.events {
+            if event == "ready" {
+                if !state.busy { updateConnection(.ready) }
+            } else if event == "pressed" {
+                pressed = true
+            } else if event == "unsupported" {
+                unsupported = true
+            } else if event.hasPrefix("error: ") {
+                failure = String(event.dropFirst(7))
+            }
         }
+
+        monitor.stop()
+        await monitor.finished.value
+        state.buttonMonitor = nil
+        guard !Task.isCancelled, !state.busy else { return }
+        if pressed {
+            toggleContinuous()
+        } else if unsupported {
+            updateConnection(.ready)
+        } else {
+            updateConnection(.failed, error: "iX110に接続できませんでした。USB接続とScanSnap Homeの終了を確認してください。\n\n"
+                + (failure ?? "スキャナーの監視が終了しました。Homebrew版SANEが必要です。"))
+        }
+    }
+
+    private func updateConnection(_ connection: ConnectionStatus, error: String? = nil) {
+        state.connectionError = error
+        if state.connection != connection { state.connection = connection }
     }
 
     @MainActor
@@ -849,8 +925,11 @@ struct ScanView: View {
                 state.busy = false
             }
 
-            // Finish a background USB check before the scan session opens the device.
-            if let check = state.connectionCheck { _ = await check.result }
+            // Release the button monitor's USB handle before opening the device to scan.
+            if let monitor = state.buttonMonitor {
+                monitor.stop()
+                await monitor.finished.value
+            }
             do {
                 while state.continuous {
                     let loaded = try await Task.detached(priority: .userInitiated) {
@@ -891,6 +970,7 @@ struct ScanView: View {
         let scanDate = state.firstScanDate
         state.busy = true
         state.status = "ファイル名と保存先を確認中…"
+        state.buttonMonitor?.stop()
 
         Task { @MainActor in
             defer { state.busy = false }
