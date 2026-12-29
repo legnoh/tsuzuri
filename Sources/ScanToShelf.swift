@@ -931,7 +931,7 @@ struct ScanView: View {
 @main
 struct ScanApp: App {
     var body: some Scene {
-        Window("ScanToShelf", id: "scan") { ScanView() }
+        Window("綴", id: "scan") { ScanView() }
             .windowResizability(.contentSize)
     }
 }

@@ -10,7 +10,8 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$proj
 zip="$output_dir/ScanToShelf-$version.zip"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-bundle="$stage/ScanToShelf.app"
+app_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$project/Resources/Info.plist")"
+bundle="$stage/$app_name.app"
 iconset="$stage/AppIcon.iconset"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/sane" "$iconset"
 
