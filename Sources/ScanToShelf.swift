@@ -797,8 +797,9 @@ struct ScanView: View {
                         .disabled(state.preparingScan)
                 }
             }
-            Text("本体のScanボタンか「スキャン開始」を押して、原稿を1枚ずつ差し込んでください。")
+            Text("本体のScanか「スキャン開始」を押し、原稿を1枚ずつ入れます。")
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Text("読み取り済み  \(state.pages.count) ページ")
                 .monospacedDigit()
             HStack {
