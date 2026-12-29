@@ -7,6 +7,7 @@ output_dir="${1:-$project/dist}"
 mkdir -p "$output_dir"
 output_dir="${output_dir:A}"
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$project/Resources/Info.plist")"
+minimum_macos="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$project/Resources/Info.plist")"
 zip="$output_dir/Tsuzuri-$version.zip"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
@@ -43,12 +44,12 @@ ICON
 sips -g pixelWidth -g pixelHeight -g hasAlpha "$bundle/Contents/Resources/AppIcon.icns"
 cp -X "$project/Resources/Info.plist" "$bundle/Contents/"
 cp -X "$project"/Resources/sane/*.conf "$bundle/Contents/Resources/sane/"
-swiftc -module-cache-path "$stage/module-cache" -target arm64-apple-macos13.0 -parse-as-library -O \
+swiftc -module-cache-path "$stage/module-cache" -target "arm64-apple-macos${minimum_macos}" -parse-as-library -O \
     "$project/Sources/ScanToShelf.swift" -o "$bundle/Contents/MacOS/iX110Scan"
 sane_prefix="$(brew --prefix sane-backends)"
 sane_library="$sane_prefix/lib/libsane.1.dylib"
 button_monitor="$bundle/Contents/MacOS/ScanButtonMonitor"
-clang -arch arm64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror \
+clang -arch arm64 -mmacosx-version-min="$minimum_macos" -O2 -Wall -Wextra -Werror \
     -I"$sane_prefix/include" "$project/Sources/ScanButtonMonitor.c" "$sane_library" -o "$button_monitor"
 sane_install_name="$(otool -D "$sane_library" | tail -n 1)"
 if [[ "$sane_install_name" != "$sane_library" ]]; then

@@ -8,7 +8,7 @@ Tsuzuriは、USB接続したScanSnap iX110で連続スキャンし、原稿を�
 brew install --cask legnoh/etc/tsuzuri
 ```
 
-Apple Silicon搭載MacとmacOS 13以降が必要です。Homebrewはスキャンに必要な `sane-backends` もインストールします。Apple Intelligenceによる提案にはmacOS 26以降と利用可能なオンデバイスモデルが必要です。PDFのOCRにはmacOSのVisionを使います。
+Apple Silicon搭載MacとmacOS 26 Tahoe以降が必要です。Homebrewはスキャンに必要な `sane-backends` もインストールします。Apple Intelligenceによる提案には、システム設定でApple Intelligenceを有効にし、オンデバイスモデルが利用できる状態にしてください。PDFのOCRにはmacOSのVisionを使います。
 
 GitHub ReleasesからZIPを取得して手動でもインストールできます。その場合は `brew install sane-backends` を別途実行してください。
 

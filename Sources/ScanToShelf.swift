@@ -421,7 +421,7 @@ enum ReceiptNaming {
 
 enum OnDeviceFilename {
     static func suggest(from lines: [String]) async -> DocumentMetadata? {
-        guard #available(macOS 26.0, *), !lines.isEmpty else { return nil }
+        guard !lines.isEmpty else { return nil }
         let model = SystemLanguageModel.default
         guard case .available = model.availability else { return nil }
 
@@ -578,7 +578,7 @@ struct DocumentFolders {
         } else {
             fallback = root
         }
-        guard #available(macOS 26.0, *), !title.isEmpty || !excerpt.isEmpty,
+        guard !title.isEmpty || !excerpt.isEmpty,
               !ranked.isEmpty else { return fallback }
         let model = SystemLanguageModel.default
         guard case .available = model.availability else { return fallback }
@@ -631,7 +631,6 @@ struct DocumentFolders {
         }
     }
 
-    @available(macOS 26.0, *)
     private func select(model: SystemLanguageModel, candidates: [DocumentFolder],
                         title: String, excerpt: String) async -> DocumentFolder? {
         var seen: Set<URL> = []
