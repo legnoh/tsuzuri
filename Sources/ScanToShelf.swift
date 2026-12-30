@@ -1036,12 +1036,19 @@ final class ScanState: ObservableObject {
     @Published var selectedPageID: ScannedPage.ID?
 
     var selectedPage: ScannedPage? { pages.first { $0.id == selectedPageID } }
-    var cropInProgress: Bool { pages.contains(where: \.cropping) }
+    var cropInProgress: Bool { pages.contains { $0.cropEnabled && $0.cropping } }
     var pageEditingLocked: Bool { preparingScan || (busy && !continuous) }
 
+    @MainActor
     func addPage(_ page: ScannedPage) {
+        var page = page
+        page.cropEnabled = true
+        page.cropping = page.cropped == nil
         pages.append(page)
         selectedPageID = page.id
+        if page.cropping {
+            Task { await completeCrop(of: page, reportFailure: false) }
+        }
     }
 
     func removeSelectedPage() {
@@ -1057,27 +1064,29 @@ final class ScanState: ObservableObject {
     }
 
     @MainActor
-    func toggleCrop(for pageID: ScannedPage.ID) async {
-        guard !pageEditingLocked, let index = pages.firstIndex(where: { $0.id == pageID }),
-              !pages[index].cropping else { return }
-        if pages[index].cropped != nil {
-            pages[index].cropEnabled.toggle()
-            return
-        }
-
-        let original = pages[index].original
+    func setCrop(_ enabled: Bool, for pageID: ScannedPage.ID) {
+        guard !pageEditingLocked, let index = pages.firstIndex(where: { $0.id == pageID }) else { return }
+        pages[index].cropEnabled = enabled
+        guard enabled, pages[index].cropped == nil, !pages[index].cropping else { return }
         pages[index].cropping = true
+        let page = pages[index]
+        Task { await completeCrop(of: page, reportFailure: true) }
+    }
+
+    @MainActor
+    private func completeCrop(of page: ScannedPage, reportFailure: Bool) async {
         let result = await Task.detached(priority: .userInitiated) {
-            Result { try Scanner.autoCrop(original) }
+            Result { try Scanner.autoCrop(page.original) }
         }.value
-        guard let current = pages.firstIndex(where: { $0.id == pageID }) else { return }
-        pages[current].cropping = false
+        guard let index = pages.firstIndex(where: { $0.id == page.id }) else { return }
+        pages[index].cropping = false
         switch result {
         case .success(let cropped):
-            pages[current].cropped = cropped
-            pages[current].cropEnabled = true
+            pages[index].cropped = cropped
         case .failure(let error):
-            errorMessage = error.localizedDescription
+            let enabled = pages[index].cropEnabled
+            pages[index].cropEnabled = false
+            if enabled && reportFailure { errorMessage = error.localizedDescription }
         }
     }
 
@@ -1279,10 +1288,9 @@ struct ScanView: View {
                 HStack {
                     Toggle("自動切り出し", isOn: Binding(
                         get: { page.cropEnabled },
-                        set: { _ in Task { await state.toggleCrop(for: page.id) } }
+                        set: { state.setCrop($0, for: page.id) }
                     ))
-                    .disabled(page.cropping)
-                    if page.cropping {
+                    if page.cropping && page.cropEnabled {
                         ProgressView().controlSize(.small)
                     }
                     Spacer()
