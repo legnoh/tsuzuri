@@ -146,27 +146,14 @@ enum Scanner {
 
         let request = VNDetectDocumentSegmentationRequest()
         try? VNImageRequestHandler(cgImage: image).perform([request])
-        let document = request.results?.first
-        let sourceImage = CIImage(cgImage: image)
-        let bounds = sourceImage.extent
-        let region = document.flatMap { observation -> CGRect? in
-            guard observation.confidence >= 0.8 else { return nil }
+        let document = request.results?.first.flatMap { observation -> [CGPoint]? in
             let box = observation.boundingBox
-            let detected = CGRect(x: box.minX * bounds.width, y: box.minY * bounds.height,
-                                  width: box.width * bounds.width, height: box.height * bounds.height)
-                .intersection(bounds)
-            guard !detected.isNull, detected.width >= 180, detected.height >= 180 else { return nil }
-            return detected
-        } ?? bounds
-
-        // Round up to preserve at least 5 mm at the scanner's 300 dpi.
-        let clearance = ceil(5 * 300 / 25.4)
-        let crop = region.insetBy(dx: -clearance, dy: -clearance).integral
-        let background = CIImage(color: .white).cropped(to: crop)
-        let imageWithMargin = sourceImage.composited(over: background)
-        guard let result = imageContext.createCGImage(imageWithMargin, from: crop) else {
-            throw ScanFailure(message: "原稿の余白を調整できませんでした。")
+            guard observation.confidence >= 0.8,
+                  box.width * CGFloat(image.width) >= 180,
+                  box.height * CGFloat(image.height) >= 180 else { return nil }
+            return [observation.topLeft, observation.topRight, observation.bottomRight, observation.bottomLeft]
         }
+        let result = try renderWhiteMargin(image, document: document)
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output as CFMutableData,
             UTType.png.identifier as CFString, 1, nil) else {
@@ -177,6 +164,41 @@ enum Scanner {
             throw ScanFailure(message: "余白を調整した画像を保存できませんでした。")
         }
         return output as Data
+    }
+
+    static func renderWhiteMargin(_ image: CGImage, document: [CGPoint]?) throws -> CGImage {
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let outline = CGMutablePath()
+        if let document {
+            let corners = document.map { CGPoint(x: $0.x * bounds.width, y: $0.y * bounds.height) }
+            outline.addLines(between: corners)
+            outline.closeSubpath()
+        }
+        let detected = outline.boundingBoxOfPath.intersection(bounds)
+        let hasOutline = !outline.isEmpty && !detected.isEmpty && !detected.isNull
+        let region = hasOutline ? detected : bounds
+
+        // Round up to preserve at least 5 mm at the scanner's 300 dpi.
+        let clearance = ceil(5 * 300 / 25.4)
+        let crop = region.insetBy(dx: -clearance, dy: -clearance).integral
+        let canvas = CGRect(origin: .zero, size: crop.size)
+        guard let context = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw ScanFailure(message: "原稿の余白を調整できませんでした。")
+        }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(canvas)
+        context.translateBy(x: -crop.minX, y: -crop.minY)
+        if hasOutline {
+            context.addPath(outline)
+            context.clip()
+        }
+        context.draw(image, in: bounds)
+        guard let result = context.makeImage() else {
+            throw ScanFailure(message: "原稿の余白を調整できませんでした。")
+        }
+        return result
     }
 
     static func paperIsLoaded(attempts: Int = 3) throws -> Bool {
