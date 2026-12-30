@@ -236,30 +236,69 @@ enum Scanner {
         try (pdf as Data).write(to: destination, options: .atomic)
     }
 
-    static func mergeSpread(left: ScannedPage, right: ScannedPage) throws -> ScannedPage {
+    private static func rectifySpreadPage(_ image: CGImage) -> CGImage? {
+        let request = VNDetectDocumentSegmentationRequest()
+        guard (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil,
+              let document = request.results?.first, document.confidence >= 0.8,
+              let filter = CIFilter(name: "CIPerspectiveCorrection") else { return nil }
+
+        let input = CIImage(cgImage: image)
+        filter.setValue(input, forKey: kCIInputImageKey)
+        for (key, point) in [("inputTopLeft", document.topLeft), ("inputTopRight", document.topRight),
+                             ("inputBottomLeft", document.bottomLeft), ("inputBottomRight", document.bottomRight)] {
+            filter.setValue(CIVector(x: point.x * input.extent.width, y: point.y * input.extent.height), forKey: key)
+        }
+        guard let corrected = filter.outputImage, corrected.extent.width >= 180,
+              corrected.extent.height >= 180 else { return nil }
+        return imageContext.createCGImage(corrected, from: corrected.extent.integral)
+    }
+
+    static func spreadLayout(_ sizes: [CGSize], align: Bool) -> [CGRect] {
+        let height = sizes.map(\.height).max() ?? 0
+        let matchHeight = align && sizes.allSatisfy { $0.height >= height * 0.85 }
+        var x: CGFloat = 0
+        return sizes.map { size in
+            let scale = matchHeight ? height / size.height : 1
+            let width = (size.width * scale).rounded()
+            let frame = CGRect(x: x, y: height - size.height * scale, width: width, height: size.height * scale)
+            x += width
+            return frame
+        }
+    }
+
+    static func mergeSpread(left: ScannedPage, right: ScannedPage, align: Bool = true) throws -> ScannedPage {
         let error = ScanFailure(message: "見開きを結合できませんでした。")
         let inputs = try [left, right].map { page in
             guard let source = CGImageSourceCreateWithData(page.image.data as CFData, nil),
                   let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 throw error
             }
+            var alignedImage = image
+            if align, page.cropEnabled,
+               let originalSource = CGImageSourceCreateWithData(page.original.data as CFData, nil),
+               let original = CGImageSourceCreateImageAtIndex(originalSource, 0, nil),
+               let corrected = rectifySpreadPage(original) {
+                alignedImage = corrected
+            }
             let rotation = page.rotation ?? .upright
             let sideways = rotation == .left || rotation == .right
-            return (image: image, rotation: rotation, width: sideways ? image.height : image.width,
-                    height: sideways ? image.width : image.height)
+            return (image: alignedImage, rotation: rotation,
+                    size: CGSize(width: sideways ? alignedImage.height : alignedImage.width,
+                                 height: sideways ? alignedImage.width : alignedImage.height))
         }
-        let width = inputs[0].width + inputs[1].width
-        let height = max(inputs[0].height, inputs[1].height)
+        let frames = spreadLayout(inputs.map(\.size), align: align && left.cropEnabled && right.cropEnabled)
+        let width = Int(frames[1].maxX)
+        let height = Int(ceil(max(frames[0].maxY, frames[1].maxY)))
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw error }
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        var x = 0
-        for input in inputs {
+        for (input, frame) in zip(inputs, frames) {
             let image = input.image
             context.saveGState()
-            context.translateBy(x: CGFloat(x), y: CGFloat(height - input.height))
+            context.translateBy(x: frame.minX, y: frame.minY)
+            context.scaleBy(x: frame.width / input.size.width, y: frame.height / input.size.height)
             switch input.rotation {
             case .upright: break
             case .right:
@@ -274,7 +313,6 @@ enum Scanner {
             }
             context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
             context.restoreGState()
-            x += input.width
         }
         let data = NSMutableData()
         guard let merged = context.makeImage(),
@@ -1233,6 +1271,7 @@ final class ScanState: ObservableObject {
     @Published var proposalAttempt = 0
     @Published var folderChoice: URL?
     @Published var choosingSpread = false
+    @Published var alignSpread = true
     @Published var spreadLeft: ScannedPage.ID?
     @Published var spreadRight: ScannedPage.ID?
 
@@ -1274,7 +1313,7 @@ final class ScanState: ObservableObject {
     }
 
     @MainActor
-    func mergeSpread(leftID: ScannedPage.ID, rightID: ScannedPage.ID) async throws {
+    func mergeSpread(leftID: ScannedPage.ID, rightID: ScannedPage.ID, align: Bool) async throws {
         guard !busy, !cropInProgress, leftID != rightID,
               let left = pages.first(where: { $0.id == leftID }),
               let right = pages.first(where: { $0.id == rightID }),
@@ -1282,7 +1321,7 @@ final class ScanState: ObservableObject {
         busy = true
         defer { busy = false }
         let merged = try await Task.detached(priority: .userInitiated) {
-            try Scanner.mergeSpread(left: left, right: right)
+            try Scanner.mergeSpread(left: left, right: right, align: align)
         }.value
         pages.removeAll { $0.id == leftID || $0.id == rightID }
         pages.insert(merged, at: index)
@@ -1634,6 +1673,7 @@ struct ScanView: View {
                 spreadSide("左ページ", selection: $state.spreadLeft)
                 spreadSide("右ページ", selection: $state.spreadRight)
             }
+            Toggle("紙端と高さを自動で揃える", isOn: $state.alignSpread)
             HStack {
                 Button("左右を入れ替え") {
                     let left = state.spreadLeft
@@ -1645,10 +1685,11 @@ struct ScanView: View {
                     .keyboardShortcut(.cancelAction)
                 Button("結合") {
                     guard let leftID = state.spreadLeft, let rightID = state.spreadRight else { return }
+                    let align = state.alignSpread
                     state.choosingSpread = false
                     Task {
                         do {
-                            try await state.mergeSpread(leftID: leftID, rightID: rightID)
+                            try await state.mergeSpread(leftID: leftID, rightID: rightID, align: align)
                         } catch {
                             state.errorMessage = error.localizedDescription
                         }
