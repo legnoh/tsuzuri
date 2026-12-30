@@ -121,12 +121,12 @@ enum Scanner {
         let scannedAt = Date()
         let rawData = try withTemporaryDirectory { directory in
             let image = directory.appendingPathComponent("scan.png")
-            let arguments = ["--mode", "Color", "--resolution", "300", "--swdeskew=yes", "--swcrop=no",
+            let arguments = ["--mode", "Color", "--resolution", "300", "--swdeskew=yes", "--swcrop=yes",
                              "--format=png", "--output-file=\(image.path)"]
             try runScanimage(arguments, output: image, errors: directory.appendingPathComponent("error.log"))
             return try Data(contentsOf: image)
         }
-        let data = try cropWithClearance(rawData)
+        let data = try addWhiteMargin(to: rawData)
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: 1024
@@ -138,22 +138,13 @@ enum Scanner {
         return ScannedPage(data: data, preview: preview, scannedAt: scannedAt)
     }
 
-    static func cropWithClearance(_ data: Data) throws -> Data {
+    static func addWhiteMargin(to data: Data) throws -> Data {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ScanFailure(message: "スキャン画像を開けませんでした。")
         }
 
-        let request = VNDetectDocumentSegmentationRequest()
-        try? VNImageRequestHandler(cgImage: image).perform([request])
-        let document = request.results?.first.flatMap { observation -> [CGPoint]? in
-            let box = observation.boundingBox
-            guard observation.confidence >= 0.8,
-                  box.width * CGFloat(image.width) >= 180,
-                  box.height * CGFloat(image.height) >= 180 else { return nil }
-            return [observation.topLeft, observation.topRight, observation.bottomRight, observation.bottomLeft]
-        }
-        let result = try renderWhiteMargin(image, document: document)
+        let result = try renderWhiteMargin(image)
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output as CFMutableData,
             UTType.png.identifier as CFString, 1, nil) else {
@@ -166,22 +157,11 @@ enum Scanner {
         return output as Data
     }
 
-    static func renderWhiteMargin(_ image: CGImage, document: [CGPoint]?) throws -> CGImage {
-        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        let outline = CGMutablePath()
-        if let document {
-            let corners = document.map { CGPoint(x: $0.x * bounds.width, y: $0.y * bounds.height) }
-            outline.addLines(between: corners)
-            outline.closeSubpath()
-        }
-        let detected = outline.boundingBoxOfPath.intersection(bounds)
-        let hasOutline = !outline.isEmpty && !detected.isEmpty && !detected.isNull
-        let region = hasOutline ? detected : bounds
-
+    static func renderWhiteMargin(_ image: CGImage) throws -> CGImage {
         // Round up to preserve at least 5 mm at the scanner's 300 dpi.
         let clearance = ceil(5 * 300 / 25.4)
-        let crop = region.insetBy(dx: -clearance, dy: -clearance).integral
-        let canvas = CGRect(origin: .zero, size: crop.size)
+        let canvas = CGRect(x: 0, y: 0, width: CGFloat(image.width) + 2 * clearance,
+                            height: CGFloat(image.height) + 2 * clearance)
         guard let context = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
                                       bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
@@ -189,12 +169,7 @@ enum Scanner {
         }
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(canvas)
-        context.translateBy(x: -crop.minX, y: -crop.minY)
-        if hasOutline {
-            context.addPath(outline)
-            context.clip()
-        }
-        context.draw(image, in: bounds)
+        context.draw(image, in: canvas.insetBy(dx: clearance, dy: clearance))
         guard let result = context.makeImage() else {
             throw ScanFailure(message: "原稿の余白を調整できませんでした。")
         }
