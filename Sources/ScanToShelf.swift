@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import CoreText
 import FoundationModels
 import ImageIO
@@ -120,8 +121,14 @@ enum Scanner {
         throw ScanFailure(message: "原稿センサーの状態を取得できませんでした。接続を確認し、連続スキャンをやり直してください。")
     }
 
-    static func writePDF(from pages: [Data], to destination: URL,
-                         firstPageText: [VNRecognizedTextObservation]? = nil) throws {
+    struct PreparedPage {
+        let image: CGImage
+        let text: [VNRecognizedTextObservation]
+    }
+
+    private static let imageContext = CIContext()
+
+    static func writePDF(from pages: [Data], to destination: URL, firstPage: PreparedPage? = nil) throws {
         let pdf = NSMutableData()
         guard let consumer = CGDataConsumer(data: pdf as CFMutableData),
               let context = CGContext(consumer: consumer, mediaBox: nil, nil) else {
@@ -129,39 +136,80 @@ enum Scanner {
         }
 
         let pointsPerPixel = 72.0 / 300.0
-        for (index, page) in pages.enumerated() {
-            guard let source = CGImageSourceCreateWithData(page as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                throw ScanFailure(message: "スキャン画像を開けませんでした。")
-            }
-            var bounds = CGRect(x: 0, y: 0, width: Double(image.width) * pointsPerPixel,
-                                height: Double(image.height) * pointsPerPixel)
-            let text = try (index == 0 ? firstPageText : nil) ?? recognizeText(in: image)
+        for (index, data) in pages.enumerated() {
+            let page = try (index == 0 ? firstPage : nil) ?? preparePage(from: data)
+            var bounds = CGRect(x: 0, y: 0, width: Double(page.image.width) * pointsPerPixel,
+                                height: Double(page.image.height) * pointsPerPixel)
             let mediaBox = Data(bytes: &bounds, count: MemoryLayout<CGRect>.size)
             context.beginPDFPage([kCGPDFContextMediaBox: mediaBox] as CFDictionary)
-            context.draw(image, in: bounds)
-            drawSearchableText(text, on: context, page: bounds)
+            context.draw(page.image, in: bounds)
+            drawSearchableText(page.text, on: context, page: bounds)
             context.endPDFPage()
         }
         context.closePDF()
         try (pdf as Data).write(to: destination, options: .atomic)
     }
 
-    static func firstPageText(from page: Data) throws -> [VNRecognizedTextObservation] {
-        guard let source = CGImageSourceCreateWithData(page as CFData, nil),
+    static func preparePage(from data: Data) throws -> PreparedPage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ScanFailure(message: "スキャン画像を開けませんでした。")
         }
-        return try recognizeText(in: image)
-    }
 
-    private static func recognizeText(in image: CGImage) throws -> [VNRecognizedTextObservation] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         let supported = try request.supportedRecognitionLanguages()
         request.recognitionLanguages = ["ja-JP", "en-US"].filter { supported.contains($0) }
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        return request.results ?? []
+
+        func recognize(_ orientation: CGImagePropertyOrientation) throws -> [VNRecognizedTextObservation] {
+            try VNImageRequestHandler(cgImage: image, orientation: orientation).perform([request])
+            return request.results ?? []
+        }
+
+        let original = try recognize(.up)
+        var candidates: [(orientation: CGImagePropertyOrientation, text: [VNRecognizedTextObservation], score: Double)] = [
+            (.up, original, orientationScore(original, width: image.width, height: image.height))
+        ]
+        for orientation: CGImagePropertyOrientation in [.right, .down, .left] {
+            guard let result = try? recognize(orientation) else { continue }
+            let sideways = orientation != .down
+            let score = orientationScore(result, width: sideways ? image.height : image.width,
+                                         height: sideways ? image.width : image.height)
+            candidates.append((orientation, result, score))
+        }
+
+        let ranked = candidates.sorted { $0.score > $1.score }
+        guard let best = ranked.first, best.orientation != .up,
+              let runnerUp = ranked.dropFirst().first,
+              best.score >= 6, best.score >= max(runnerUp.score + 3, runnerUp.score * 1.25) else {
+            return PreparedPage(image: image, text: original)
+        }
+
+        let rotated = CIImage(cgImage: image).oriented(best.orientation)
+        guard let uprightImage = imageContext.createCGImage(rotated, from: rotated.extent) else {
+            return PreparedPage(image: image, text: original)
+        }
+        return PreparedPage(image: uprightImage, text: best.text)
+    }
+
+    private static func orientationScore(_ observations: [VNRecognizedTextObservation],
+                                         width: Int, height: Int) -> Double {
+        observations.reduce(0) { sum, observation in
+            guard let text = observation.topCandidates(1).first, text.confidence >= 0.5 else { return sum }
+            let letters = text.string.filter { $0.isLetter || $0.isNumber }.count
+            let box = observation.boundingBox
+            let horizontal = box.width * CGFloat(width) > box.height * CGFloat(height) * 1.3
+            guard letters >= 3, horizontal else { return sum }
+
+            // Vision may recognize upside-down text. Check that character positions advance left to right.
+            let string = text.string
+            let first = string.startIndex
+            let last = string.index(before: string.endIndex)
+            guard let start = try? text.boundingBox(for: first..<string.index(after: first)),
+                  let end = try? text.boundingBox(for: last..<string.endIndex),
+                  end.boundingBox.midX > start.boundingBox.midX else { return sum }
+            return sum + Double(min(letters, 100)) * Double(text.confidence)
+        }
     }
 
     private static func drawSearchableText(_ observations: [VNRecognizedTextObservation],
@@ -974,10 +1022,10 @@ struct ScanView: View {
 
         Task { @MainActor in
             defer { state.busy = false }
-            let firstPageText = try? await Task.detached(priority: .userInitiated) {
-                try Scanner.firstPageText(from: firstPage)
+            let preparedFirstPage = try? await Task.detached(priority: .userInitiated) {
+                try Scanner.preparePage(from: firstPage)
             }.value
-            let lines = firstPageText?.compactMap { $0.topCandidates(1).first?.string } ?? []
+            let lines = preparedFirstPage?.text.compactMap { $0.topCandidates(1).first?.string } ?? []
             let modelMetadata = await OnDeviceFilename.suggest(from: lines)
             let metadata = ReceiptNaming.apply(to: modelMetadata, lines: lines)
             let filename = SuggestedFilename.make(lines: lines, metadata: metadata, scanDate: scanDate)
@@ -997,7 +1045,7 @@ struct ScanView: View {
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try Scanner.writePDF(from: pages, to: destination,
-                                         firstPageText: firstPageText)
+                                         firstPage: preparedFirstPage)
                 }.value
                 state.savedFile = destination
                 state.clearPages()

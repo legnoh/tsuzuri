@@ -1,6 +1,6 @@
 # Tsuzuri
 
-Tsuzuriは、USB接続したScanSnap iX110で連続スキャンし、原稿の傾きを自動補正して検索可能なPDFにまとめるmacOSアプリです。OCRで読み取った日付や件名をファイル名に使い、iCloud Driveの「書類」から保存先を提案します。Apple Intelligenceが利用できるMacでは、オンデバイスモデルも提案に使います。
+Tsuzuriは、USB接続したScanSnap iX110で連続スキャンし、原稿の傾きと文字の向きを自動補正して検索可能なPDFにまとめるmacOSアプリです。OCRで読み取った日付や件名をファイル名に使い、iCloud Driveの「書類」から保存先を提案します。Apple Intelligenceが利用できるMacでは、オンデバイスモデルも提案に使います。
 
 ## インストール
 
