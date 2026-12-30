@@ -121,12 +121,12 @@ enum Scanner {
         let scannedAt = Date()
         let rawData = try withTemporaryDirectory { directory in
             let image = directory.appendingPathComponent("scan.png")
-            let arguments = ["--mode", "Color", "--resolution", "300", "--swdeskew=yes", "--swcrop=no",
+            let arguments = ["--mode", "Color", "--resolution", "300", "--swdeskew=yes", "--swcrop=yes",
                              "--format=png", "--output-file=\(image.path)"]
             try runScanimage(arguments, output: image, errors: directory.appendingPathComponent("error.log"))
             return try Data(contentsOf: image)
         }
-        let data = try cropWithClearance(rawData)
+        let data = try addWhiteMargin(to: rawData)
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: 1024
@@ -138,35 +138,13 @@ enum Scanner {
         return ScannedPage(data: data, preview: preview, scannedAt: scannedAt)
     }
 
-    static func cropWithClearance(_ data: Data) throws -> Data {
+    static func addWhiteMargin(to data: Data) throws -> Data {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ScanFailure(message: "スキャン画像を開けませんでした。")
         }
 
-        let request = VNDetectDocumentSegmentationRequest()
-        try? VNImageRequestHandler(cgImage: image).perform([request])
-        let document = request.results?.first
-        let sourceImage = CIImage(cgImage: image)
-        let bounds = sourceImage.extent
-        let region = document.flatMap { observation -> CGRect? in
-            guard observation.confidence >= 0.8 else { return nil }
-            let box = observation.boundingBox
-            let detected = CGRect(x: box.minX * bounds.width, y: box.minY * bounds.height,
-                                  width: box.width * bounds.width, height: box.height * bounds.height)
-                .intersection(bounds)
-            guard !detected.isNull, detected.width >= 180, detected.height >= 180 else { return nil }
-            return detected
-        } ?? bounds
-
-        // Round up to preserve at least 5 mm at the scanner's 300 dpi.
-        let clearance = ceil(5 * 300 / 25.4)
-        let crop = region.insetBy(dx: -clearance, dy: -clearance).integral
-        let background = CIImage(color: .white).cropped(to: crop)
-        let imageWithMargin = sourceImage.composited(over: background)
-        guard let result = imageContext.createCGImage(imageWithMargin, from: crop) else {
-            throw ScanFailure(message: "原稿の余白を調整できませんでした。")
-        }
+        let result = try renderWhiteMargin(image)
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output as CFMutableData,
             UTType.png.identifier as CFString, 1, nil) else {
@@ -177,6 +155,25 @@ enum Scanner {
             throw ScanFailure(message: "余白を調整した画像を保存できませんでした。")
         }
         return output as Data
+    }
+
+    static func renderWhiteMargin(_ image: CGImage) throws -> CGImage {
+        // Round up to preserve at least 5 mm at the scanner's 300 dpi.
+        let clearance = ceil(5 * 300 / 25.4)
+        let canvas = CGRect(x: 0, y: 0, width: CGFloat(image.width) + 2 * clearance,
+                            height: CGFloat(image.height) + 2 * clearance)
+        guard let context = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw ScanFailure(message: "原稿の余白を調整できませんでした。")
+        }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(canvas)
+        context.draw(image, in: canvas.insetBy(dx: clearance, dy: clearance))
+        guard let result = context.makeImage() else {
+            throw ScanFailure(message: "原稿の余白を調整できませんでした。")
+        }
+        return result
     }
 
     static func paperIsLoaded(attempts: Int = 3) throws -> Bool {
