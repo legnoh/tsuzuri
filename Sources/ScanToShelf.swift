@@ -34,12 +34,34 @@ enum PageRotation: Int {
     }
 }
 
-struct ScannedPage: Identifiable {
-    let id = UUID()
+struct ScannedImage {
     let data: Data
     let preview: CGImage
+
+    init(data: Data) throws {
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1024
+        ] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
+            throw ScanFailure(message: "スキャン画像を開けませんでした。")
+        }
+        self.data = data
+        self.preview = preview
+    }
+}
+
+struct ScannedPage: Identifiable {
+    let id = UUID()
+    let original: ScannedImage
     let scannedAt: Date
     var rotation: PageRotation?
+    var cropped: ScannedImage?
+    var cropEnabled = false
+    var cropping = false
+
+    var image: ScannedImage { cropEnabled ? cropped ?? original : original }
 }
 
 enum Scanner {
@@ -119,61 +141,49 @@ enum Scanner {
 
     static func scanPage() throws -> ScannedPage {
         let scannedAt = Date()
-        let rawData = try withTemporaryDirectory { directory in
+        let data = try withTemporaryDirectory { directory in
             let image = directory.appendingPathComponent("scan.png")
-            let arguments = ["--mode", "Color", "--resolution", "300", "--swdeskew=yes", "--swcrop=yes",
+            let arguments = ["--mode", "Color", "--resolution", "300", "--swdeskew=yes", "--swcrop=no",
                              "--format=png", "--output-file=\(image.path)"]
             try runScanimage(arguments, output: image, errors: directory.appendingPathComponent("error.log"))
             return try Data(contentsOf: image)
         }
-        let data = try addWhiteMargin(to: rawData)
-        let options = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1024
-        ] as CFDictionary
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
-            throw ScanFailure(message: "スキャン画像を開けませんでした。")
-        }
-        return ScannedPage(data: data, preview: preview, scannedAt: scannedAt)
+        return ScannedPage(original: try ScannedImage(data: data), scannedAt: scannedAt)
     }
 
-    static func addWhiteMargin(to data: Data) throws -> Data {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+    static func autoCrop(_ original: ScannedImage) throws -> ScannedImage {
+        guard let source = CGImageSourceCreateWithData(original.data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ScanFailure(message: "スキャン画像を開けませんでした。")
         }
+        let request = VNDetectDocumentSegmentationRequest()
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        guard let document = request.results?.first, document.confidence >= 0.8,
+              let result = cropDocument(image, normalizedBounds: document.boundingBox) else {
+            throw ScanFailure(message: "原稿の境界を検出できませんでした。元の画像を表示しています。")
+        }
 
-        let result = try renderWhiteMargin(image)
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output as CFMutableData,
             UTType.png.identifier as CFString, 1, nil) else {
-            throw ScanFailure(message: "余白を調整した画像を保存できませんでした。")
+            throw ScanFailure(message: "切り出し画像を作成できませんでした。")
         }
         CGImageDestinationAddImage(destination, result, nil)
         guard CGImageDestinationFinalize(destination) else {
-            throw ScanFailure(message: "余白を調整した画像を保存できませんでした。")
+            throw ScanFailure(message: "切り出し画像を作成できませんでした。")
         }
-        return output as Data
+        return try ScannedImage(data: output as Data)
     }
 
-    static func renderWhiteMargin(_ image: CGImage) throws -> CGImage {
-        // Round up to preserve at least 5 mm at the scanner's 300 dpi.
-        let clearance = ceil(5 * 300 / 25.4)
-        let canvas = CGRect(x: 0, y: 0, width: CGFloat(image.width) + 2 * clearance,
-                            height: CGFloat(image.height) + 2 * clearance)
-        guard let context = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-            throw ScanFailure(message: "原稿の余白を調整できませんでした。")
-        }
-        context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(canvas)
-        context.draw(image, in: canvas.insetBy(dx: clearance, dy: clearance))
-        guard let result = context.makeImage() else {
-            throw ScanFailure(message: "原稿の余白を調整できませんでした。")
-        }
-        return result
+    static func cropDocument(_ image: CGImage, normalizedBounds box: CGRect) -> CGImage? {
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let crop = CGRect(x: box.minX * width, y: (1 - box.maxY) * height,
+                          width: box.width * width, height: box.height * height)
+            .integral.intersection(bounds)
+        guard !crop.isNull, crop.width >= 180, crop.height >= 180, crop != bounds else { return nil }
+        return image.cropping(to: crop)
     }
 
     static func paperIsLoaded(attempts: Int = 3) throws -> Bool {
@@ -225,7 +235,7 @@ enum Scanner {
     }
 
     static func preparePage(from page: ScannedPage) throws -> PreparedPage {
-        guard let source = CGImageSourceCreateWithData(page.data as CFData, nil),
+        guard let source = CGImageSourceCreateWithData(page.image.data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ScanFailure(message: "スキャン画像を開けませんでした。")
         }
@@ -1057,6 +1067,7 @@ final class ScanState: ObservableObject {
     @Published var selectedPageID: ScannedPage.ID?
 
     var selectedPage: ScannedPage? { pages.first { $0.id == selectedPageID } }
+    var cropInProgress: Bool { pages.contains(where: \.cropping) }
     var pageEditingLocked: Bool { preparingScan || (busy && !continuous) }
 
     func addPage(_ page: ScannedPage) {
@@ -1074,6 +1085,31 @@ final class ScanState: ObservableObject {
         guard !pageEditingLocked, let index = pages.firstIndex(where: { $0.id == selectedPageID }) else { return }
         let current = pages[index].rotation ?? .upright
         pages[index].rotation = PageRotation(rawValue: (current.rawValue + (clockwise ? 1 : 3)) % 4)
+    }
+
+    @MainActor
+    func toggleCrop(for pageID: ScannedPage.ID) async {
+        guard !pageEditingLocked, let index = pages.firstIndex(where: { $0.id == pageID }),
+              !pages[index].cropping else { return }
+        if pages[index].cropped != nil {
+            pages[index].cropEnabled.toggle()
+            return
+        }
+
+        let original = pages[index].original
+        pages[index].cropping = true
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try Scanner.autoCrop(original) }
+        }.value
+        guard let current = pages.firstIndex(where: { $0.id == pageID }) else { return }
+        pages[current].cropping = false
+        switch result {
+        case .success(let cropped):
+            pages[current].cropped = cropped
+            pages[current].cropEnabled = true
+        case .failure(let error):
+            errorMessage = error.localizedDescription
+        }
     }
 
     func clearPages() {
@@ -1126,7 +1162,7 @@ struct ScanView: View {
                     .disabled(state.preparingScan || state.readingPage || (state.busy && !state.continuous))
                 Spacer()
                 Button("保存(PDF)", action: savePDF)
-                    .disabled(state.pages.isEmpty || state.busy)
+                    .disabled(state.pages.isEmpty || state.busy || state.cropInProgress)
             }
             if state.busy {
                 HStack {
@@ -1222,6 +1258,18 @@ struct ScanView: View {
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                     .accessibilityLabel("原稿のプレビュー")
                 HStack {
+                    Toggle("自動切り出し", isOn: Binding(
+                        get: { page.cropEnabled },
+                        set: { _ in Task { await state.toggleCrop(for: page.id) } }
+                    ))
+                    .disabled(page.cropping)
+                    if page.cropping {
+                        ProgressView().controlSize(.small)
+                    }
+                    Spacer()
+                }
+                .controlSize(.small)
+                HStack {
                     Button {
                         state.rotateSelectedPage(clockwise: false)
                     } label: {
@@ -1246,7 +1294,7 @@ struct ScanView: View {
     }
 
     private func pageImage(_ page: ScannedPage) -> some View {
-        Image(decorative: page.preview, scale: 1, orientation: page.rotation?.previewOrientation ?? .up)
+        Image(decorative: page.image.preview, scale: 1, orientation: page.rotation?.previewOrientation ?? .up)
             .resizable()
             .scaledToFit()
     }
@@ -1360,7 +1408,7 @@ struct ScanView: View {
 
     @MainActor
     private func savePDF() {
-        guard !state.busy, let firstPage = state.pages.first else { return }
+        guard !state.busy, !state.cropInProgress, let firstPage = state.pages.first else { return }
         let pages = state.pages
         let scanDate = firstPage.scannedAt
         state.busy = true
