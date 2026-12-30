@@ -226,12 +226,23 @@ enum Scanner {
                                 height: Double(page.image.height) * pointsPerPixel)
             let mediaBox = Data(bytes: &bounds, count: MemoryLayout<CGRect>.size)
             context.beginPDFPage([kCGPDFContextMediaBox: mediaBox] as CFDictionary)
-            context.draw(page.image, in: bounds)
+            context.draw(jpegForPDF(page.image) ?? page.image, in: bounds)
             drawSearchableText(page.text, on: context, page: bounds)
             context.endPDFPage()
         }
         context.closePDF()
         try (pdf as Data).write(to: destination, options: .atomic)
+    }
+
+    static func jpegForPDF(_ image: CGImage) -> CGImage? {
+        let data = NSMutableData()
+        guard let encoder = CGImageDestinationCreateWithData(data as CFMutableData,
+            UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(encoder, image, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
+        guard CGImageDestinationFinalize(encoder),
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        // Draw a JPEG-backed image so the PDF can embed the compressed stream.
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
     static func preparePage(from page: ScannedPage) throws -> PreparedPage {
