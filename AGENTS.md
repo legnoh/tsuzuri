@@ -2,7 +2,7 @@
 
 ## リポジトリの構成
 
-- `Sources/ScanToShelf.swift` はSwiftUI画面、SANEとの連携、画像処理、VisionによるOCR、PDF出力、Foundation Modelsによる提案を実装しています。
+- `Sources/Tsuzuri.swift` はSwiftUI画面、SANEとの連携、画像処理、VisionによるOCR、PDF出力、Foundation Modelsによる提案を実装しています。
 - `Sources/` のスキャナーボタン監視コードはHomebrew版のlibsaneを使います。
 - `Resources/Info.plist` にアプリのバージョンと動作要件を設定します。
 - `scripts/build.zsh` はアプリのビルド、署名、ZIP作成を行います。
