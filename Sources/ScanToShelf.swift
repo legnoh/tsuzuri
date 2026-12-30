@@ -89,7 +89,7 @@ enum Scanner {
     static func scanPage() throws -> Data {
         let data = try withTemporaryDirectory { directory in
             let image = directory.appendingPathComponent("scan.png")
-            let arguments = ["--mode", "Color", "--resolution", "300", "--swcrop=yes",
+            let arguments = ["--mode", "Color", "--resolution", "300", "--swdeskew=yes", "--swcrop=yes",
                              "--format=png", "--output-file=\(image.path)"]
             try runScanimage(arguments, output: image, errors: directory.appendingPathComponent("error.log"))
             return try Data(contentsOf: image)
