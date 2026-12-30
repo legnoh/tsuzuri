@@ -12,6 +12,36 @@ struct ScanFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
+enum PageRotation: Int {
+    case upright, right, inverted, left
+
+    var imageOrientation: CGImagePropertyOrientation {
+        switch self {
+        case .upright: return .up
+        case .right: return .right
+        case .inverted: return .down
+        case .left: return .left
+        }
+    }
+
+    var previewOrientation: Image.Orientation {
+        switch self {
+        case .upright: return .up
+        case .right: return .right
+        case .inverted: return .down
+        case .left: return .left
+        }
+    }
+}
+
+struct ScannedPage: Identifiable {
+    let id = UUID()
+    let data: Data
+    let preview: CGImage
+    let scannedAt: Date
+    var rotation: PageRotation?
+}
+
 enum Scanner {
     private static func runScanimage(_ arguments: [String], output: URL, errors: URL, attempts: Int = 3) throws {
         let candidates = ["/opt/homebrew/bin/scanimage", "/usr/local/bin/scanimage"]
@@ -87,7 +117,8 @@ enum Scanner {
         return try operation(directory)
     }
 
-    static func scanPage() throws -> Data {
+    static func scanPage() throws -> ScannedPage {
+        let scannedAt = Date()
         let data = try withTemporaryDirectory { directory in
             let image = directory.appendingPathComponent("scan.png")
             let arguments = ["--mode", "Color", "--resolution", "300", "--swdeskew=yes", "--swcrop=yes",
@@ -95,11 +126,15 @@ enum Scanner {
             try runScanimage(arguments, output: image, errors: directory.appendingPathComponent("error.log"))
             return try Data(contentsOf: image)
         }
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1024
+        ] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else {
+              let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
             throw ScanFailure(message: "スキャン画像を開けませんでした。")
         }
-        return data
+        return ScannedPage(data: data, preview: preview, scannedAt: scannedAt)
     }
 
     static func paperIsLoaded(attempts: Int = 3) throws -> Bool {
@@ -128,7 +163,7 @@ enum Scanner {
 
     private static let imageContext = CIContext()
 
-    static func writePDF(from pages: [Data], to destination: URL, firstPage: PreparedPage? = nil) throws {
+    static func writePDF(from pages: [ScannedPage], to destination: URL, firstPage: PreparedPage? = nil) throws {
         let pdf = NSMutableData()
         guard let consumer = CGDataConsumer(data: pdf as CFMutableData),
               let context = CGContext(consumer: consumer, mediaBox: nil, nil) else {
@@ -136,8 +171,8 @@ enum Scanner {
         }
 
         let pointsPerPixel = 72.0 / 300.0
-        for (index, data) in pages.enumerated() {
-            let page = try (index == 0 ? firstPage : nil) ?? preparePage(from: data)
+        for (index, scannedPage) in pages.enumerated() {
+            let page = try (index == 0 ? firstPage : nil) ?? preparePage(from: scannedPage)
             var bounds = CGRect(x: 0, y: 0, width: Double(page.image.width) * pointsPerPixel,
                                 height: Double(page.image.height) * pointsPerPixel)
             let mediaBox = Data(bytes: &bounds, count: MemoryLayout<CGRect>.size)
@@ -150,8 +185,8 @@ enum Scanner {
         try (pdf as Data).write(to: destination, options: .atomic)
     }
 
-    static func preparePage(from data: Data) throws -> PreparedPage {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+    static func preparePage(from page: ScannedPage) throws -> PreparedPage {
+        guard let source = CGImageSourceCreateWithData(page.data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ScanFailure(message: "スキャン画像を開けませんでした。")
         }
@@ -164,6 +199,14 @@ enum Scanner {
         func recognize(_ orientation: CGImagePropertyOrientation) throws -> [VNRecognizedTextObservation] {
             try VNImageRequestHandler(cgImage: image, orientation: orientation).perform([request])
             return request.results ?? []
+        }
+
+        if let orientation = page.rotation?.imageOrientation {
+            let text = try recognize(orientation)
+            guard let adjusted = rotatedImage(image, orientation: orientation) else {
+                throw ScanFailure(message: "ページを回転できませんでした。")
+            }
+            return PreparedPage(image: adjusted, text: text)
         }
 
         let original = try recognize(.up)
@@ -185,11 +228,16 @@ enum Scanner {
             return PreparedPage(image: image, text: original)
         }
 
-        let rotated = CIImage(cgImage: image).oriented(best.orientation)
-        guard let uprightImage = imageContext.createCGImage(rotated, from: rotated.extent) else {
+        guard let uprightImage = rotatedImage(image, orientation: best.orientation) else {
             return PreparedPage(image: image, text: original)
         }
         return PreparedPage(image: uprightImage, text: best.text)
+    }
+
+    private static func rotatedImage(_ image: CGImage, orientation: CGImagePropertyOrientation) -> CGImage? {
+        if orientation == .up { return image }
+        let rotated = CIImage(cgImage: image).oriented(orientation)
+        return imageContext.createCGImage(rotated, from: rotated.extent)
     }
 
     private static func orientationScore(_ observations: [VNRecognizedTextObservation],
@@ -798,17 +846,32 @@ enum ConnectionStatus {
 }
 
 final class ScanState: ObservableObject {
-    @Published private(set) var pages: [Data] = []
-    private(set) var firstScanDate: Date?
+    @Published private(set) var pages: [ScannedPage] = []
+    @Published var selectedPageID: ScannedPage.ID?
 
-    func addPage(_ page: Data, scannedAt: Date) {
-        if pages.isEmpty { firstScanDate = scannedAt }
+    var selectedPage: ScannedPage? { pages.first { $0.id == selectedPageID } }
+    var pageEditingLocked: Bool { preparingScan || (busy && !continuous) }
+
+    func addPage(_ page: ScannedPage) {
         pages.append(page)
+        selectedPageID = page.id
+    }
+
+    func removeSelectedPage() {
+        guard !pageEditingLocked, let index = pages.firstIndex(where: { $0.id == selectedPageID }) else { return }
+        pages.remove(at: index)
+        selectedPageID = pages.isEmpty ? nil : pages[min(index, pages.count - 1)].id
+    }
+
+    func rotateSelectedPage(clockwise: Bool) {
+        guard !pageEditingLocked, let index = pages.firstIndex(where: { $0.id == selectedPageID }) else { return }
+        let current = pages[index].rotation ?? .upright
+        pages[index].rotation = PageRotation(rawValue: (current.rawValue + (clockwise ? 1 : 3)) % 4)
     }
 
     func clearPages() {
         pages.removeAll()
-        firstScanDate = nil
+        selectedPageID = nil
     }
 
     @Published var connection: ConnectionStatus = .unchecked
@@ -864,6 +927,9 @@ struct ScanView: View {
                     Text(state.status).foregroundStyle(.secondary)
                 }
             }
+            if let page = state.selectedPage {
+                preview(for: page)
+            }
             if let savedFile = state.savedFile {
                 HStack {
                     Text("保存済み · \(savedFile.lastPathComponent)")
@@ -901,6 +967,81 @@ struct ScanView: View {
         } message: {
             Text(state.errorMessage ?? "")
         }
+    }
+
+    private func preview(for page: ScannedPage) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(Array(state.pages.enumerated()), id: \.element.id) { index, item in
+                            Button {
+                                state.selectedPageID = item.id
+                            } label: {
+                                VStack(spacing: 4) {
+                                    pageImage(item)
+                                        .frame(width: 50, height: 60)
+                                    Text("\(index + 1)ページ")
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background {
+                                    if item.id == state.selectedPageID {
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .fill(Color.accentColor.opacity(0.18))
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(item.id == state.selectedPageID ? .isSelected : [])
+                            .id(item.id)
+                        }
+                    }
+                }
+                .onChange(of: state.selectedPageID, initial: true) { _, id in
+                    if let id { scroll.scrollTo(id, anchor: .center) }
+                }
+                .accessibilityLabel("読み取ったページ")
+            }
+            .frame(width: 80, height: 244)
+
+            VStack(spacing: 8) {
+                pageImage(page)
+                    .padding(8)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 212)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                    .accessibilityLabel("原稿のプレビュー")
+                HStack {
+                    Button {
+                        state.rotateSelectedPage(clockwise: false)
+                    } label: {
+                        Label("左に回転", systemImage: "rotate.left")
+                    }
+                    Button {
+                        state.rotateSelectedPage(clockwise: true)
+                    } label: {
+                        Label("右に回転", systemImage: "rotate.right")
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        state.removeSelectedPage()
+                    } label: {
+                        Label("削除", systemImage: "trash")
+                    }
+                }
+                .controlSize(.small)
+            }
+        }
+        .disabled(state.pageEditingLocked)
+    }
+
+    private func pageImage(_ page: ScannedPage) -> some View {
+        Image(decorative: page.preview, scale: 1, orientation: page.rotation?.previewOrientation ?? .up)
+            .resizable()
+            .scaledToFit()
     }
 
     @MainActor
@@ -993,11 +1134,10 @@ struct ScanView: View {
                     if loaded {
                         state.readingPage = true
                         state.status = "読み取り中…"
-                        let scannedAt = Date()
                         let page = try await Task.detached(priority: .userInitiated) {
                             try Scanner.scanPage()
                         }.value
-                        state.addPage(page, scannedAt: scannedAt)
+                        state.addPage(page)
                         state.status = "次の原稿を待っています…"
                         state.readingPage = false
                     }
@@ -1015,7 +1155,7 @@ struct ScanView: View {
     private func savePDF() {
         guard !state.busy, let firstPage = state.pages.first else { return }
         let pages = state.pages
-        let scanDate = state.firstScanDate
+        let scanDate = firstPage.scannedAt
         state.busy = true
         state.status = "ファイル名と保存先を確認中…"
         state.buttonMonitor?.stop()
