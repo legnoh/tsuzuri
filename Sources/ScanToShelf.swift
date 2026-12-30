@@ -239,7 +239,7 @@ enum Scanner {
     // Detect a solid scanner-background strip touching an edge of an upright page.
     static func spreadEdgeTrim(_ image: CGImage, fromRight: Bool, bottom: Bool = false) -> Int {
         let axisLength = bottom ? image.height : image.width
-        let samples = min(axisLength, 800)
+        let samples = min(axisLength, 4096)
         let width = bottom ? 48 : samples
         let height = bottom ? samples : 48
         let bytesPerRow = width * 4
@@ -274,7 +274,19 @@ enum Scanner {
                 difference(pixel(distance + 3, row), edge[index]) > 20
             }
             guard persistent.count * 10 >= rows.count * 7 else { return 0 }
-            return Int((Double(distance) * Double(axisLength) / Double(samples)).rounded())
+            // A scanner shadow can change color across the strip while remaining
+            // nearly uniform along it. Stop where the column starts to vary with the content.
+            var boundary = distance
+            if !bottom {
+                for candidate in distance..<(distance + max(8, samples / 100)) {
+                    let column = rows.map { pixel(candidate, $0) }
+                    let middle = column[column.count / 2]
+                    guard column.filter({ difference($0, middle) <= 16 }).count * 10 >= rows.count * 9
+                    else { break }
+                    boundary = candidate + 1
+                }
+            }
+            return Int((Double(boundary) * Double(axisLength) / Double(samples)).rounded())
         }
         return 0
     }
