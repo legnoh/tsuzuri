@@ -253,6 +253,49 @@ enum Scanner {
         return imageContext.createCGImage(corrected, from: corrected.extent.integral)
     }
 
+    // Detect a solid scanner-background strip touching an edge of an upright page.
+    static func spreadEdgeTrim(_ image: CGImage, fromRight: Bool, bottom: Bool = false) -> Int {
+        let axisLength = bottom ? image.height : image.width
+        let samples = min(axisLength, 800)
+        let width = bottom ? 48 : samples
+        let height = bottom ? samples : 48
+        let bytesPerRow = width * 4
+        guard samples >= 100, let context = CGContext(data: nil, width: width, height: height,
+              bitsPerComponent: 8, bytesPerRow: bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue), let data = context.data else { return 0 }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let pixels = data.assumingMemoryBound(to: UInt8.self)
+        let rows = 5..<43
+        func pixel(_ distance: Int, _ row: Int) -> (Int, Int, Int) {
+            let x = bottom ? row : (fromRight ? width - 1 - distance : distance)
+            let y = bottom ? height - 1 - distance : row
+            let offset = y * bytesPerRow + x * 4
+            return (Int(pixels[offset]), Int(pixels[offset + 1]), Int(pixels[offset + 2]))
+        }
+        func difference(_ a: (Int, Int, Int), _ b: (Int, Int, Int)) -> Int {
+            max(abs(a.0 - b.0), abs(a.1 - b.1), abs(a.2 - b.2))
+        }
+        let edge = rows.map { pixel(2, $0) }
+        let reference = edge[edge.count / 2]
+        guard max(reference.0, reference.1, reference.2) < 235,
+              max(reference.0, reference.1, reference.2) - min(reference.0, reference.1, reference.2) <= 32,
+              edge.filter({ difference($0, reference) <= 14 }).count * 10 >= rows.count * 9 else { return 0 }
+
+        for distance in 3...max(3, samples * 16 / 100) {
+            let changed = rows.enumerated().filter { index, row in
+                difference(pixel(distance, row), edge[index]) > 20
+            }
+            guard changed.count * 10 >= rows.count * 7 else { continue }
+            // Require the change to persist and keep the transition on the paper side.
+            let persistent = rows.enumerated().filter { index, row in
+                difference(pixel(distance + 3, row), edge[index]) > 20
+            }
+            guard persistent.count * 10 >= rows.count * 7 else { return 0 }
+            return Int((Double(distance) * Double(axisLength) / Double(samples)).rounded())
+        }
+        return 0
+    }
+
     static func spreadLayout(_ sizes: [CGSize], align: Bool) -> [CGRect] {
         let height = sizes.map(\.height).max() ?? 0
         let matchHeight = align && sizes.allSatisfy { $0.height >= height * 0.85 }
@@ -268,12 +311,12 @@ enum Scanner {
 
     static func mergeSpread(left: ScannedPage, right: ScannedPage, align: Bool = true) throws -> ScannedPage {
         let error = ScanFailure(message: "見開きを結合できませんでした。")
-        let inputs = try [left, right].map { page in
+        let images = try [left, right].enumerated().map { index, page in
             guard let source = CGImageSourceCreateWithData(page.image.data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                  let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 throw error
             }
-            var alignedImage = image
+            var alignedImage = decoded
             if align, page.cropEnabled,
                let originalSource = CGImageSourceCreateWithData(page.original.data as CFData, nil),
                let original = CGImageSourceCreateImageAtIndex(originalSource, 0, nil),
@@ -281,12 +324,40 @@ enum Scanner {
                 alignedImage = corrected
             }
             let rotation = page.rotation ?? .upright
+            let image = alignedImage
             let sideways = rotation == .left || rotation == .right
-            return (image: alignedImage, rotation: rotation,
-                    size: CGSize(width: sideways ? alignedImage.height : alignedImage.width,
-                                 height: sideways ? alignedImage.width : alignedImage.height))
+            let width = sideways ? image.height : image.width
+            let height = sideways ? image.width : image.height
+            var upright = image
+            if rotation != .upright {
+                guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                    bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw error }
+                switch rotation {
+                case .upright: break
+                case .right:
+                    context.translateBy(x: 0, y: CGFloat(image.width))
+                    context.rotate(by: -.pi / 2)
+                case .inverted:
+                    context.translateBy(x: CGFloat(image.width), y: CGFloat(image.height))
+                    context.rotate(by: .pi)
+                case .left:
+                    context.translateBy(x: CGFloat(image.height), y: 0)
+                    context.rotate(by: .pi / 2)
+                }
+                context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                guard let rotated = context.makeImage() else { throw error }
+                upright = rotated
+            }
+            guard align else { return upright }
+            let fromRight = index == 0
+            let trim = spreadEdgeTrim(upright, fromRight: fromRight)
+            let bottomTrim = spreadEdgeTrim(upright, fromRight: false, bottom: true)
+            guard trim > 0 || bottomTrim > 0 else { return upright }
+            let rect = CGRect(x: fromRight ? 0 : trim, y: 0, width: width - trim, height: height - bottomTrim)
+            return upright.cropping(to: rect) ?? upright
         }
-        let frames = spreadLayout(inputs.map(\.size), align: align && left.cropEnabled && right.cropEnabled)
+        let frames = spreadLayout(images.map { CGSize(width: $0.width, height: $0.height) }, align: align)
         let width = Int(frames[1].maxX)
         let height = Int(ceil(max(frames[0].maxY, frames[1].maxY)))
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -294,25 +365,8 @@ enum Scanner {
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw error }
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        for (input, frame) in zip(inputs, frames) {
-            let image = input.image
-            context.saveGState()
-            context.translateBy(x: frame.minX, y: frame.minY)
-            context.scaleBy(x: frame.width / input.size.width, y: frame.height / input.size.height)
-            switch input.rotation {
-            case .upright: break
-            case .right:
-                context.translateBy(x: 0, y: CGFloat(image.width))
-                context.rotate(by: -.pi / 2)
-            case .inverted:
-                context.translateBy(x: CGFloat(image.width), y: CGFloat(image.height))
-                context.rotate(by: .pi)
-            case .left:
-                context.translateBy(x: CGFloat(image.height), y: 0)
-                context.rotate(by: .pi / 2)
-            }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-            context.restoreGState()
+        for (image, frame) in zip(images, frames) {
+            context.draw(image, in: frame)
         }
         let data = NSMutableData()
         guard let merged = context.makeImage(),
