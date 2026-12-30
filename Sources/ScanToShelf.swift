@@ -61,6 +61,7 @@ struct ScannedPage: Identifiable {
     var cropEnabled = false
     var cropping = false
     var commentary: String?
+    var spreadSources: [ScannedPage] = []
 
     var image: ScannedImage { cropEnabled ? cropped ?? original : original }
 }
@@ -233,6 +234,57 @@ enum Scanner {
         }
         context.closePDF()
         try (pdf as Data).write(to: destination, options: .atomic)
+    }
+
+    static func mergeSpread(left: ScannedPage, right: ScannedPage) throws -> ScannedPage {
+        let error = ScanFailure(message: "見開きを結合できませんでした。")
+        let inputs = try [left, right].map { page in
+            guard let source = CGImageSourceCreateWithData(page.image.data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                throw error
+            }
+            let rotation = page.rotation ?? .upright
+            let sideways = rotation == .left || rotation == .right
+            return (image: image, rotation: rotation, width: sideways ? image.height : image.width,
+                    height: sideways ? image.width : image.height)
+        }
+        let width = inputs[0].width + inputs[1].width
+        let height = max(inputs[0].height, inputs[1].height)
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw error }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        var x = 0
+        for input in inputs {
+            let image = input.image
+            context.saveGState()
+            context.translateBy(x: CGFloat(x), y: CGFloat(height - input.height))
+            switch input.rotation {
+            case .upright: break
+            case .right:
+                context.translateBy(x: 0, y: CGFloat(image.width))
+                context.rotate(by: -.pi / 2)
+            case .inverted:
+                context.translateBy(x: CGFloat(image.width), y: CGFloat(image.height))
+                context.rotate(by: .pi)
+            case .left:
+                context.translateBy(x: CGFloat(image.height), y: 0)
+                context.rotate(by: .pi / 2)
+            }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            context.restoreGState()
+            x += input.width
+        }
+        let data = NSMutableData()
+        guard let merged = context.makeImage(),
+              let encoder = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil)
+        else { throw error }
+        CGImageDestinationAddImage(encoder, merged, nil)
+        guard CGImageDestinationFinalize(encoder) else { throw error }
+        return ScannedPage(original: try ScannedImage(data: data as Data),
+                           scannedAt: min(left.scannedAt, right.scannedAt), rotation: .upright,
+                           spreadSources: [left, right])
     }
 
     static func jpegForPDF(_ image: CGImage) -> CGImage? {
@@ -1180,6 +1232,9 @@ final class ScanState: ObservableObject {
     @Published var filenameEdited = false
     @Published var proposalAttempt = 0
     @Published var folderChoice: URL?
+    @Published var choosingSpread = false
+    @Published var spreadLeft: ScannedPage.ID?
+    @Published var spreadRight: ScannedPage.ID?
 
     @Published private(set) var pages: [ScannedPage] = []
     @Published var selectedPageID: ScannedPage.ID?
@@ -1203,7 +1258,7 @@ final class ScanState: ObservableObject {
     }
 
     @MainActor
-    private func generatePageCommentary() async {
+    func generatePageCommentary() async {
         guard !generatingPageCommentary else { return }
         generatingPageCommentary = true
         defer { generatingPageCommentary = false }
@@ -1216,6 +1271,32 @@ final class ScanState: ObservableObject {
                 pages[index].commentary = commentary
             }
         }
+    }
+
+    @MainActor
+    func mergeSpread(leftID: ScannedPage.ID, rightID: ScannedPage.ID) async throws {
+        guard !busy, !cropInProgress, leftID != rightID,
+              let left = pages.first(where: { $0.id == leftID }),
+              let right = pages.first(where: { $0.id == rightID }),
+              let index = pages.firstIndex(where: { $0.id == leftID || $0.id == rightID }) else { return }
+        busy = true
+        defer { busy = false }
+        let merged = try await Task.detached(priority: .userInitiated) {
+            try Scanner.mergeSpread(left: left, right: right)
+        }.value
+        pages.removeAll { $0.id == leftID || $0.id == rightID }
+        pages.insert(merged, at: index)
+        selectedPageID = merged.id
+        Task { await generatePageCommentary() }
+    }
+
+    func splitSelectedSpread() {
+        guard !pageEditingLocked, let index = pages.firstIndex(where: { $0.id == selectedPageID }) else { return }
+        let sources = pages[index].spreadSources
+        guard !sources.isEmpty else { return }
+        pages.replaceSubrange(index...index, with: sources)
+        selectedPageID = sources.first?.id
+        Task { await generatePageCommentary() }
     }
 
     func removeSelectedPage() {
@@ -1380,6 +1461,7 @@ struct ScanView: View {
         }
         .padding(24)
         .frame(width: 465, alignment: .leading)
+        .sheet(isPresented: $state.choosingSpread) { spreadPicker }
         .alert("操作を完了できませんでした", isPresented: Binding(
             get: { state.errorMessage != nil },
             set: { if !$0 { state.errorMessage = nil } }
@@ -1524,9 +1606,78 @@ struct ScanView: View {
                     }
                 }
                 .controlSize(.small)
+                HStack {
+                    Button("見開きに結合…") {
+                        guard let index = state.pages.firstIndex(where: { $0.id == page.id }),
+                              state.pages.count >= 2 else { return }
+                        let leftIndex = min(index, state.pages.count - 2)
+                        state.spreadLeft = state.pages[leftIndex].id
+                        state.spreadRight = state.pages[leftIndex + 1].id
+                        state.choosingSpread = true
+                    }
+                    .disabled(state.pages.count < 2 || state.busy || state.cropInProgress)
+                    if !page.spreadSources.isEmpty {
+                        Button("見開きを分割") { state.splitSelectedSpread() }
+                    }
+                    Spacer()
+                }
+                .controlSize(.small)
             }
         }
         .disabled(state.pageEditingLocked)
+    }
+
+    private var spreadPicker: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("見開きに結合").font(.headline)
+            HStack(alignment: .top, spacing: 12) {
+                spreadSide("左ページ", selection: $state.spreadLeft)
+                spreadSide("右ページ", selection: $state.spreadRight)
+            }
+            HStack {
+                Button("左右を入れ替え") {
+                    let left = state.spreadLeft
+                    state.spreadLeft = state.spreadRight
+                    state.spreadRight = left
+                }
+                Spacer()
+                Button("キャンセル") { state.choosingSpread = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("結合") {
+                    guard let leftID = state.spreadLeft, let rightID = state.spreadRight else { return }
+                    state.choosingSpread = false
+                    Task {
+                        do {
+                            try await state.mergeSpread(leftID: leftID, rightID: rightID)
+                        } catch {
+                            state.errorMessage = error.localizedDescription
+                        }
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(state.spreadLeft == nil || state.spreadRight == nil || state.spreadLeft == state.spreadRight)
+            }
+        }
+        .padding(20)
+        .frame(width: 465)
+    }
+
+    private func spreadSide(_ title: String, selection: Binding<ScannedPage.ID?>) -> some View {
+        VStack {
+            Picker(title, selection: selection) {
+                ForEach(Array(state.pages.enumerated()), id: \.element.id) { index, page in
+                    Text("\(index + 1)ページ").tag(Optional(page.id))
+                }
+            }
+            if let page = state.pages.first(where: { $0.id == selection.wrappedValue }) {
+                pageImage(page)
+                    .padding(8)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 230)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                    .accessibilityLabel(title + "のプレビュー")
+            }
+        }
     }
 
     private func pageImage(_ page: ScannedPage) -> some View {
