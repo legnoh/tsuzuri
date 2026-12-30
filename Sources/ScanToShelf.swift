@@ -1057,6 +1057,16 @@ final class ScanState: ObservableObject {
         selectedPageID = pages.isEmpty ? nil : pages[min(index, pages.count - 1)].id
     }
 
+    func movePage(_ id: ScannedPage.ID, to targetID: ScannedPage.ID) -> Bool {
+        guard !pageEditingLocked,
+              let source = pages.firstIndex(where: { $0.id == id }),
+              let target = pages.firstIndex(where: { $0.id == targetID }),
+              source != target else { return false }
+        pages.move(fromOffsets: IndexSet(integer: source), toOffset: source < target ? target + 1 : target)
+        selectedPageID = id
+        return true
+    }
+
     func rotateSelectedPage(clockwise: Bool) {
         guard !pageEditingLocked, let index = pages.firstIndex(where: { $0.id == selectedPageID }) else { return }
         let current = pages[index].rotation ?? .upright
@@ -1148,8 +1158,6 @@ struct ScanView: View {
                        action: toggleContinuous)
                     .disabled(state.preparingScan || state.readingPage || (state.busy && !state.continuous))
                 Spacer()
-                Button("保存(PDF)", action: savePDF)
-                    .disabled(!canSave)
             }
             if state.busy {
                 HStack {
@@ -1219,6 +1227,7 @@ struct ScanView: View {
                 get: { state.filename },
                 set: { state.filename = $0; state.filenameEdited = true }
             ))
+            .disabled(state.filename.isEmpty && !state.filenameEdited)
             if let key = proposalKey, state.proposal?.key != key {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -1227,14 +1236,19 @@ struct ScanView: View {
                 }
                 .font(.callout)
             } else if let folders = state.proposal?.folders {
-                Picker("保存先", selection: $state.folderChoice) {
-                    ForEach(folders, id: \.url) { folder in
-                        let path = (["書類"] + folder.components).joined(separator: " / ")
-                        Text(path).tag(Optional(folder.url)).help(path)
+                HStack {
+                    Picker("保存先", selection: $state.folderChoice) {
+                        ForEach(folders, id: \.url) { folder in
+                            let path = (["書類"] + folder.components).joined(separator: " / ")
+                            Text(path).tag(Optional(folder.url)).help(path)
+                        }
+                        Text("保存時に指定").tag(nil as URL?)
                     }
-                    Text("保存時に指定").tag(nil as URL?)
+                    .frame(maxWidth: .infinity)
+                    .help(state.folderChoice?.path ?? "保存ダイアログでフォルダを指定します。")
+                    Button("保存(PDF)", action: savePDF)
+                        .disabled(!canSave)
                 }
-                .help(state.folderChoice?.path ?? "保存ダイアログでフォルダを指定します。")
             }
         }
         .disabled(state.busy)
@@ -1266,6 +1280,13 @@ struct ScanView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .draggable(item.id.uuidString)
+                            .dropDestination(for: String.self) { items, _ in
+                                guard items.count == 1, let id = items.first.flatMap(UUID.init(uuidString:)) else {
+                                    return false
+                                }
+                                return state.movePage(id, to: item.id)
+                            }
                             .accessibilityAddTraits(item.id == state.selectedPageID ? .isSelected : [])
                             .id(item.id)
                         }
