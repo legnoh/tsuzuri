@@ -27,3 +27,7 @@ Apple Silicon搭載Mac、macOS 26以降のSDKを提供するXcodeまたはComman
 ```
 
 `dist/` にアドホック署名付きのZIPを生成します。スキャンにはHomebrew版SANEを使います。
+
+## ライセンス
+
+Tsuzuriは [MIT License](LICENSE) で公開しています。Homebrewで別途導入する [SANE](https://sane-project.org/license.html) には、SANE自身のライセンスが適用されます。

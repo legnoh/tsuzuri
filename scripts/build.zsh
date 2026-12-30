@@ -43,6 +43,7 @@ output.write_bytes(b"icns" + pack(">I", len(payload) + 8) + payload)
 ICON
 sips -g pixelWidth -g pixelHeight -g hasAlpha "$bundle/Contents/Resources/AppIcon.icns"
 cp -X "$project/Resources/Info.plist" "$bundle/Contents/"
+cp -X "$project/LICENSE" "$bundle/Contents/Resources/"
 cp -X "$project"/Resources/sane/*.conf "$bundle/Contents/Resources/sane/"
 swiftc -module-cache-path "$stage/module-cache" -target "arm64-apple-macos${minimum_macos}" -parse-as-library -O \
     "$project/Sources/ScanToShelf.swift" -o "$bundle/Contents/MacOS/iX110Scan"
