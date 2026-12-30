@@ -236,23 +236,6 @@ enum Scanner {
         try (pdf as Data).write(to: destination, options: .atomic)
     }
 
-    private static func rectifySpreadPage(_ image: CGImage) -> CGImage? {
-        let request = VNDetectDocumentSegmentationRequest()
-        guard (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil,
-              let document = request.results?.first, document.confidence >= 0.8,
-              let filter = CIFilter(name: "CIPerspectiveCorrection") else { return nil }
-
-        let input = CIImage(cgImage: image)
-        filter.setValue(input, forKey: kCIInputImageKey)
-        for (key, point) in [("inputTopLeft", document.topLeft), ("inputTopRight", document.topRight),
-                             ("inputBottomLeft", document.bottomLeft), ("inputBottomRight", document.bottomRight)] {
-            filter.setValue(CIVector(x: point.x * input.extent.width, y: point.y * input.extent.height), forKey: key)
-        }
-        guard let corrected = filter.outputImage, corrected.extent.width >= 180,
-              corrected.extent.height >= 180 else { return nil }
-        return imageContext.createCGImage(corrected, from: corrected.extent.integral)
-    }
-
     // Detect a solid scanner-background strip touching an edge of an upright page.
     static func spreadEdgeTrim(_ image: CGImage, fromRight: Bool, bottom: Bool = false) -> Int {
         let axisLength = bottom ? image.height : image.width
@@ -303,7 +286,8 @@ enum Scanner {
         return sizes.map { size in
             let scale = matchHeight ? height / size.height : 1
             let width = (size.width * scale).rounded()
-            let frame = CGRect(x: x, y: height - size.height * scale, width: width, height: size.height * scale)
+            let pageHeight = matchHeight ? height : size.height
+            let frame = CGRect(x: x, y: height - pageHeight, width: width, height: pageHeight)
             x += width
             return frame
         }
@@ -316,15 +300,8 @@ enum Scanner {
                   let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 throw error
             }
-            var alignedImage = decoded
-            if align, page.cropEnabled,
-               let originalSource = CGImageSourceCreateWithData(page.original.data as CFData, nil),
-               let original = CGImageSourceCreateImageAtIndex(originalSource, 0, nil),
-               let corrected = rectifySpreadPage(original) {
-                alignedImage = corrected
-            }
             let rotation = page.rotation ?? .upright
-            let image = alignedImage
+            let image = decoded
             let sideways = rotation == .left || rotation == .right
             let width = sideways ? image.height : image.width
             let height = sideways ? image.width : image.height
