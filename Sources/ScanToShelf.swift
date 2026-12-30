@@ -939,31 +939,55 @@ final class ScannerButtonMonitor {
 
 @MainActor
 final class SaveFolderChoices: NSObject {
-    private weak var panel: NSSavePanel?
+    private let folders: [DocumentFolder]
+    private var buttons: [NSButton] = []
+    private var selection = 0
 
-    init(panel: NSSavePanel, folders: [DocumentFolder]) {
-        self.panel = panel
-        super.init()
-        panel.directoryURL = folders.first?.url
-        guard !folders.isEmpty else { return }
-
-        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 28), pullsDown: true)
-        popup.addItem(withTitle: "保存先の候補")
-        popup.menu?.autoenablesItems = false
-        for folder in folders {
-            let path = (["iCloud Drive", "書類"] + folder.components).joined(separator: " / ")
-            let item = NSMenuItem(title: path, action: #selector(chooseFolder(_:)), keyEquivalent: "")
-            item.toolTip = path
-            item.target = self
-            item.representedObject = folder.url
-            popup.menu?.addItem(item)
-        }
-        popup.setAccessibilityLabel("保存先の候補")
-        panel.accessoryView = popup
+    init(folders: [DocumentFolder]) {
+        self.folders = folders
     }
 
-    @objc private func chooseFolder(_ item: NSMenuItem) {
-        if let url = item.representedObject as? URL { panel?.directoryURL = url }
+    func choose(for panel: NSSavePanel) -> Bool {
+        guard !folders.isEmpty else { return true }
+
+        let alert = NSAlert()
+        alert.messageText = "PDFの保存先を選択"
+        alert.addButton(withTitle: "次へ")
+        alert.addButton(withTitle: "別のフォルダ…")
+        let cancel = alert.addButton(withTitle: "キャンセル")
+        cancel.keyEquivalent = "\u{1b}"
+
+        buttons = folders.enumerated().map { index, folder in
+            let path = (["iCloud Drive", "書類"] + folder.components).joined(separator: " / ")
+            let button = NSButton(radioButtonWithTitle: path, target: self, action: #selector(selectFolder(_:)))
+            button.tag = index
+            button.state = index == selection ? .on : .off
+            button.toolTip = path
+            button.cell?.lineBreakMode = .byTruncatingMiddle
+            return button
+        }
+        let stack = NSStackView(views: buttons)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.frame = NSRect(x: 0, y: 0, width: 435, height: 26 * buttons.count)
+        for button in buttons { button.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true }
+        alert.accessoryView = stack
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            panel.directoryURL = folders[selection].url
+            return true
+        case .alertSecondButtonReturn:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @objc private func selectFolder(_ sender: NSButton) {
+        selection = sender.tag
+        for button in buttons { button.state = button === sender ? .on : .off }
     }
 }
 
@@ -1326,9 +1350,8 @@ struct ScanView: View {
             panel.allowedContentTypes = [.pdf]
             panel.nameFieldStringValue = filename
             panel.canCreateDirectories = true
-            let folderChoices = SaveFolderChoices(panel: panel, folders: folders)
-            let response = withExtendedLifetime(folderChoices) { panel.runModal() }
-            guard response == .OK, let destination = panel.url else { return }
+            guard SaveFolderChoices(folders: folders).choose(for: panel),
+                  panel.runModal() == .OK, let destination = panel.url else { return }
 
             state.status = "OCR処理とPDF保存中…"
             do {
