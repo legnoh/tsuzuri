@@ -503,23 +503,23 @@ struct DocumentMetadata: Decodable {
 }
 
 enum ReceiptNaming {
-    private static let receipt = #"領\s*収\s*[書証]|レ\s*シ\s*ー\s*ト|(?<![a-z])(?:sales\s+|tax\s+|payment\s+)?receipt(?![a-z])"#
+    private static let receipt = #"領\s*収\s*(?:書|証|済)|レ\s*シ\s*ー\s*ト|(?<![a-z])(?:sales\s+|tax\s+|payment\s+)?receipt(?![a-z])"#
     private static let shopLabel = #"^\s*(?:店舗名|店名|加盟店名?|販売店名?|merchant\s+name|store\s+name)\s*(?:[:：]\s*|\s+)"#
     private static let locationLabel = #"^\s*(?:建物名|ビル名|施設名|所在地|住所|会場|location|venue|address)\s*[:：]?"#
     private static let venue = #"(?:ビル(?:ディング)?|タワー|モール|ショッピングセンター|商業施設|会館|ホール|本館|別館|[0-9]+[fF階]|\bbuilding|\btower|\bmall|\bshopping centre|\bshopping center)$"#
 
     private static let totalLabels = [
-        #"^\s*(?:領収金額|領収額|受領金額|お?支払[い]?金額|お?支払[い]?合計|amount\s+paid|paid\s+amount)\s*[:：]?"#,
-        #"^\s*(?:お?買[い]?上[げ]?合計|お?会計(?:金額)?|税込合計(?:金額)?|総合計(?:金額)?|合\s*計(?:金額)?|grand\s+total|total(?:\s+amount)?)\s*[:：]?"#
+        #"^\s*(?:領\s*収\s*(?:金\s*)?額|受領金額|お?支払[い]?\s*(?:金\s*額|合\s*計)|窓口(?:負担|支払)(?:金額|額)|amount\s+paid|paid\s+amount)\s*[:：]?"#,
+        #"^\s*(?:お?買[い]?上[げ]?合計|お?会計(?:金額)?|税込\s*合\s*計(?:金額)?|総\s*合\s*計(?:金額)?|合\s*計(?:金額)?|grand\s+total|total(?:\s+amount)?)\s*[:：]?"#
     ]
     private static let yenAmount = try! NSRegularExpression(
-        pattern: #"^\s*(?:金\s*|¥\s*|JPY\s*)?([0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)(?:\.00)?\s*(?:円|JPY)?\s*[-‐－]?\s*(?:\((?:税込|税[込抜]|うち消費税[^)]*|内消費税[^)]*)\))?\s*$"#,
+        pattern: #"^\s*(?:金\s*)?(?:[¥\\]\s*|JPY\s*)?([0-9]{1,3}(?:\s*,\s*[0-9]{3})+|[0-9]+)(?:\.00)?\s*(?:円|JPY)?\s*[-‐−]?\s*(?:也)?\s*(?:\((?:税込|うち消費税[^)]*|内消費税[^)]*)\))?\s*$"#,
         options: .caseInsensitive
     )
 
     static func apply(to metadata: DocumentMetadata?, lines: [String]) -> DocumentMetadata? {
         let lines = lines.map { $0.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespaces) }
-        guard lines.prefix(25).contains(where: { matches(receipt, in: $0) }) else { return metadata }
+        guard lines.contains(where: { matches(receipt, in: $0) }) else { return metadata }
 
         let labeledShop = lines.compactMap { line -> String? in
             guard let label = line.range(of: shopLabel, options: [.regularExpression, .caseInsensitive]) else {
@@ -546,8 +546,16 @@ enum ReceiptNaming {
                 }
                 let tail = line[label.upperBound...].trimmingCharacters(in: .whitespaces)
                 if !tail.isEmpty { return parseAmount(tail) }
-                guard index + 1 < lines.count else { return nil }
-                return parseAmount(lines[index + 1])
+                let following = lines.dropFirst(index + 1).prefix(2)
+                if let next = following.first, let amount = parseAmount(next) { return amount }
+                // OCR can split a currency marker and its amount into separate observations.
+                if following.count == 2, let marker = following.first,
+                   matches(#"^(?:金|¥|\\|JPY)$"#, in: marker), let amount = following.last {
+                    return parseAmount(marker + amount)
+                }
+                // When OCR orders columns from right to left, require a currency marker.
+                guard index > 0, hasCurrency(lines[index - 1]) else { return nil }
+                return parseAmount(lines[index - 1])
             })
             if !amounts.isEmpty { return amounts.count == 1 ? amounts.first : nil }
         }
@@ -555,10 +563,14 @@ enum ReceiptNaming {
         // Formal receipts sometimes print a standalone yen amount directly below the heading.
         guard let heading = lines.firstIndex(where: { matches(receipt, in: $0) }) else { return nil }
         let amounts = Set(lines.dropFirst(heading + 1).prefix(6).compactMap { line -> Int? in
-            guard matches(#"¥|円|\bJPY\b"#, in: line) else { return nil }
+            guard hasCurrency(line) else { return nil }
             return parseAmount(line)
         })
         return amounts.count == 1 ? amounts.first : nil
+    }
+
+    private static func hasCurrency(_ text: String) -> Bool {
+        matches(#"^[金¥\\]|円|\bJPY\b"#, in: text)
     }
 
     private static func parseAmount(_ text: String) -> Int? {
