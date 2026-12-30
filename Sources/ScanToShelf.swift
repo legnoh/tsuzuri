@@ -986,58 +986,22 @@ final class ScannerButtonMonitor {
     }
 }
 
-@MainActor
-final class SaveFolderChoices: NSObject {
-    private let folders: [DocumentFolder]
-    private var buttons: [NSButton] = []
-    private var selection = 0
+struct SaveProposalKey: Equatable {
+    let pageID: ScannedPage.ID
+    let rotation: PageRotation?
+    let cropEnabled: Bool
 
-    init(folders: [DocumentFolder]) {
-        self.folders = folders
+    init(_ page: ScannedPage) {
+        pageID = page.id
+        rotation = page.rotation
+        cropEnabled = page.cropEnabled
     }
+}
 
-    func choose(for panel: NSSavePanel) -> Bool {
-        guard !folders.isEmpty else { return true }
-
-        let alert = NSAlert()
-        alert.messageText = "PDFの保存先を選択"
-        alert.addButton(withTitle: "次へ")
-        alert.addButton(withTitle: "別のフォルダ…")
-        let cancel = alert.addButton(withTitle: "キャンセル")
-        cancel.keyEquivalent = "\u{1b}"
-
-        buttons = folders.enumerated().map { index, folder in
-            let path = (["iCloud Drive", "書類"] + folder.components).joined(separator: " / ")
-            let button = NSButton(radioButtonWithTitle: path, target: self, action: #selector(selectFolder(_:)))
-            button.tag = index
-            button.state = index == selection ? .on : .off
-            button.toolTip = path
-            button.cell?.lineBreakMode = .byTruncatingMiddle
-            return button
-        }
-        let stack = NSStackView(views: buttons)
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.frame = NSRect(x: 0, y: 0, width: 435, height: 26 * buttons.count)
-        for button in buttons { button.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true }
-        alert.accessoryView = stack
-
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            panel.directoryURL = folders[selection].url
-            return true
-        case .alertSecondButtonReturn:
-            return true
-        default:
-            return false
-        }
-    }
-
-    @objc private func selectFolder(_ sender: NSButton) {
-        selection = sender.tag
-        for button in buttons { button.state = button === sender ? .on : .off }
-    }
+struct SaveProposal {
+    let key: SaveProposalKey
+    let firstPage: Scanner.PreparedPage?
+    let folders: [DocumentFolder]
 }
 
 enum ConnectionStatus {
@@ -1063,6 +1027,11 @@ enum ConnectionStatus {
 }
 
 final class ScanState: ObservableObject {
+    @Published var proposal: SaveProposal?
+    @Published var filename = ""
+    @Published var filenameEdited = false
+    @Published var folderChoice: URL?
+
     @Published private(set) var pages: [ScannedPage] = []
     @Published var selectedPageID: ScannedPage.ID?
 
@@ -1131,6 +1100,15 @@ final class ScanState: ObservableObject {
 
 struct ScanView: View {
     @StateObject private var state = ScanState()
+    private var proposalKey: SaveProposalKey? {
+        guard !state.busy, !state.cropInProgress else { return nil }
+        return state.pages.first.map(SaveProposalKey.init)
+    }
+
+    private var canSave: Bool {
+        guard let key = proposalKey, state.proposal?.key == key else { return false }
+        return !state.filename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1162,7 +1140,7 @@ struct ScanView: View {
                     .disabled(state.preparingScan || state.readingPage || (state.busy && !state.continuous))
                 Spacer()
                 Button("保存(PDF)", action: savePDF)
-                    .disabled(state.pages.isEmpty || state.busy || state.cropInProgress)
+                    .disabled(!canSave)
             }
             if state.busy {
                 HStack {
@@ -1172,6 +1150,9 @@ struct ScanView: View {
             }
             if let page = state.selectedPage {
                 preview(for: page)
+            }
+            if !state.continuous && !state.pages.isEmpty {
+                saveFields
             }
             if let savedFile = state.savedFile {
                 HStack {
@@ -1200,6 +1181,17 @@ struct ScanView: View {
                 }
             }
         }
+        .task(id: proposalKey) {
+            if let key = proposalKey { await prepareSaveProposal(key) }
+        }
+        .onChange(of: state.pages.isEmpty) { _, empty in
+            if empty {
+                state.proposal = nil
+                state.filename = ""
+                state.filenameEdited = false
+                state.folderChoice = nil
+            }
+        }
         .padding(24)
         .frame(width: 465, alignment: .leading)
         .alert("操作を完了できませんでした", isPresented: Binding(
@@ -1210,6 +1202,33 @@ struct ScanView: View {
         } message: {
             Text(state.errorMessage ?? "")
         }
+    }
+
+    private var saveFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("ファイル名", text: Binding(
+                get: { state.filename },
+                set: { state.filename = $0; state.filenameEdited = true }
+            ))
+            if let key = proposalKey, state.proposal?.key != key {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("OCRでファイル名と保存先を確認中…")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.callout)
+            } else if let folders = state.proposal?.folders {
+                Picker("保存先", selection: $state.folderChoice) {
+                    ForEach(folders, id: \.url) { folder in
+                        let path = (["書類"] + folder.components).joined(separator: " / ")
+                        Text(path).tag(Optional(folder.url)).help(path)
+                    }
+                    Text("保存時に指定").tag(nil as URL?)
+                }
+                .help(state.folderChoice?.path ?? "保存ダイアログでフォルダを指定します。")
+            }
+        }
+        .disabled(state.busy)
     }
 
     private func preview(for page: ScannedPage) -> some View {
@@ -1407,44 +1426,57 @@ struct ScanView: View {
     }
 
     @MainActor
+    private func prepareSaveProposal(_ key: SaveProposalKey) async {
+        guard state.proposal?.key != key, let firstPage = state.pages.first else { return }
+        let preparedFirstPage = try? await Task.detached(priority: .userInitiated) {
+            try Scanner.preparePage(from: firstPage)
+        }.value
+        guard !Task.isCancelled, proposalKey == key else { return }
+        let lines = preparedFirstPage?.text.compactMap { $0.topCandidates(1).first?.string } ?? []
+        let modelMetadata = await OnDeviceFilename.suggest(from: lines)
+        guard !Task.isCancelled, proposalKey == key else { return }
+        let metadata = if ManualNaming.kind(in: lines) != nil {
+            ManualNaming.apply(to: modelMetadata, lines: lines)
+        } else {
+            ReceiptNaming.apply(to: modelMetadata, lines: lines)
+        }
+        let suggested = SuggestedFilename.make(lines: lines, metadata: metadata, scanDate: firstPage.scannedAt)
+        if !state.filenameEdited { state.filename = suggested }
+        let folders = await Task.detached(priority: .userInitiated) {
+            await DocumentFolders.discover(filename: suggested, subject: metadata?.subject)?
+                .suggestedFolders(filename: suggested, lines: lines) ?? []
+        }.value
+        guard !Task.isCancelled, proposalKey == key else { return }
+        if state.proposal == nil || (state.folderChoice != nil && !folders.contains { $0.url == state.folderChoice }) {
+            state.folderChoice = folders.first?.url
+        }
+        state.proposal = SaveProposal(key: key, firstPage: preparedFirstPage, folders: folders)
+    }
+
+    @MainActor
     private func savePDF() {
-        guard !state.busy, !state.cropInProgress, let firstPage = state.pages.first else { return }
+        guard canSave, let currentProposal = state.proposal else { return }
         let pages = state.pages
-        let scanDate = firstPage.scannedAt
+        let name = state.filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = state.folderChoice
         state.busy = true
-        state.status = "ファイル名と保存先を確認中…"
+        state.status = "保存先を確認中…"
         state.buttonMonitor?.stop()
 
         Task { @MainActor in
             defer { state.busy = false }
-            let preparedFirstPage = try? await Task.detached(priority: .userInitiated) {
-                try Scanner.preparePage(from: firstPage)
-            }.value
-            let lines = preparedFirstPage?.text.compactMap { $0.topCandidates(1).first?.string } ?? []
-            let modelMetadata = await OnDeviceFilename.suggest(from: lines)
-            let metadata = if ManualNaming.kind(in: lines) != nil {
-                ManualNaming.apply(to: modelMetadata, lines: lines)
-            } else {
-                ReceiptNaming.apply(to: modelMetadata, lines: lines)
-            }
-            let filename = SuggestedFilename.make(lines: lines, metadata: metadata, scanDate: scanDate)
-            state.status = "「書類」フォルダの保存先を確認中…"
-            let folders = await Task.detached(priority: .userInitiated) {
-                await DocumentFolders.discover(filename: filename, subject: metadata?.subject)?.suggestedFolders(filename: filename, lines: lines) ?? []
-            }.value
-
             let panel = NSSavePanel()
             panel.allowedContentTypes = [.pdf]
-            panel.nameFieldStringValue = filename
+            panel.nameFieldStringValue = name
+            panel.directoryURL = folder
             panel.canCreateDirectories = true
-            guard SaveFolderChoices(folders: folders).choose(for: panel),
-                  panel.runModal() == .OK, let destination = panel.url else { return }
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
 
             state.status = "OCR処理とPDF保存中…"
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try Scanner.writePDF(from: pages, to: destination,
-                                         firstPage: preparedFirstPage)
+                                         firstPage: currentProposal.firstPage)
                 }.value
                 state.savedFile = destination
                 state.clearPages()
