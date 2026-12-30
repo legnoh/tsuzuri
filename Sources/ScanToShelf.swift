@@ -755,10 +755,21 @@ struct DocumentFolders {
         return Set((0...(characters.count - 3)).map { String(characters[$0...($0 + 2)]) })
     }
 
-    func suggestedFolder(filename: String, lines: [String]) async -> URL {
+    func suggestedFolders(filename: String, lines: [String]) async -> [DocumentFolder] {
         let title = Self.documentTitle(filename)
         let excerpt = String(lines.joined(separator: "\n").prefix(900))
         let ranked = rank(title: title, excerpt: excerpt)
+        let preferred = await preferredFolder(title: title, excerpt: excerpt, ranked: ranked)
+        let documents = DocumentFolder(url: root, components: [])
+        let first = ranked.first { $0.folder.url == preferred }?.folder ?? documents
+        let relevant = ranked.filter { $0.score >= 12 }.map(\.folder)
+        var seen: Set<URL> = []
+        return Array(([first] + relevant + [documents])
+            .filter { seen.insert($0.url.standardizedFileURL).inserted }.prefix(3))
+    }
+
+    private func preferredFolder(title: String, excerpt: String,
+                                 ranked: [(folder: DocumentFolder, score: Int)]) async -> URL {
         let filingMatches = ranked.compactMap { item -> (url: URL, score: Int)? in
             guard let score = similarDocuments[item.folder.url.standardizedFileURL]?.first?.score else { return nil }
             return (item.folder.url, score)
@@ -923,6 +934,36 @@ final class ScannerButtonMonitor {
     func stop() {
         try? stopSignal?.close()
         stopSignal = nil
+    }
+}
+
+@MainActor
+final class SaveFolderChoices: NSObject {
+    private weak var panel: NSSavePanel?
+
+    init(panel: NSSavePanel, folders: [DocumentFolder]) {
+        self.panel = panel
+        super.init()
+        panel.directoryURL = folders.first?.url
+        guard !folders.isEmpty else { return }
+
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 28), pullsDown: true)
+        popup.addItem(withTitle: "保存先の候補")
+        popup.menu?.autoenablesItems = false
+        for folder in folders {
+            let path = (["iCloud Drive", "書類"] + folder.components).joined(separator: " / ")
+            let item = NSMenuItem(title: path, action: #selector(chooseFolder(_:)), keyEquivalent: "")
+            item.toolTip = path
+            item.target = self
+            item.representedObject = folder.url
+            popup.menu?.addItem(item)
+        }
+        popup.setAccessibilityLabel("保存先の候補")
+        panel.accessoryView = popup
+    }
+
+    @objc private func chooseFolder(_ item: NSMenuItem) {
+        if let url = item.representedObject as? URL { panel?.directoryURL = url }
     }
 }
 
@@ -1277,16 +1318,17 @@ struct ScanView: View {
             }
             let filename = SuggestedFilename.make(lines: lines, metadata: metadata, scanDate: scanDate)
             state.status = "「書類」フォルダの保存先を確認中…"
-            let folder = await Task.detached(priority: .userInitiated) {
-                await DocumentFolders.discover(filename: filename, subject: metadata?.subject)?.suggestedFolder(filename: filename, lines: lines)
+            let folders = await Task.detached(priority: .userInitiated) {
+                await DocumentFolders.discover(filename: filename, subject: metadata?.subject)?.suggestedFolders(filename: filename, lines: lines) ?? []
             }.value
 
             let panel = NSSavePanel()
-            panel.directoryURL = folder
             panel.allowedContentTypes = [.pdf]
             panel.nameFieldStringValue = filename
             panel.canCreateDirectories = true
-            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            let folderChoices = SaveFolderChoices(panel: panel, folders: folders)
+            let response = withExtendedLifetime(folderChoices) { panel.runModal() }
+            guard response == .OK, let destination = panel.url else { return }
 
             state.status = "OCR処理とPDF保存中…"
             do {
