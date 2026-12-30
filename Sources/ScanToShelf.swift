@@ -1245,6 +1245,7 @@ final class ScanState: ObservableObject {
 
 struct ScanView: View {
     @StateObject private var state = ScanState()
+    @FocusState private var filenameFocused: Bool
     private var proposalKey: SaveProposalKey? {
         guard !state.busy, !state.cropInProgress else { return nil }
         return state.pages.first.map { SaveProposalKey($0, attempt: state.proposalAttempt) }
@@ -1353,10 +1354,18 @@ struct ScanView: View {
             HStack {
                 TextField("ファイル名", text: Binding(
                     get: { state.filename },
-                    set: { state.filename = $0; state.filenameEdited = true }
+                    set: { name in
+                        guard name != state.filename else { return }
+                        state.filename = name
+                        state.filenameEdited = true
+                    }
                 ))
-                .disabled(state.filename.isEmpty && !state.filenameEdited)
-                Button("再提案") { state.proposalAttempt += 1 }
+                .focused($filenameFocused)
+                .disabled(proposalKey == nil || state.proposal?.key != proposalKey)
+                Button("再提案") {
+                    filenameFocused = false
+                    state.proposalAttempt += 1
+                }
                     .disabled(proposalKey == nil || state.proposal?.key != proposalKey)
             }
             if let key = proposalKey, state.proposal?.key != key {
@@ -1598,7 +1607,8 @@ struct ScanView: View {
         let previous = state.proposal.flatMap { candidate in
             key.describesSameImage(as: candidate.key) && key.attempt != candidate.key.attempt ? candidate : nil
         }
-        let originalName = state.filename
+        let currentName = state.filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previousName = previous.map { currentName.isEmpty ? $0.filename : currentName }
         let previousFolder = previous.flatMap { state.folderChoice ?? $0.folders.first?.url }
         let preparedFirstPage: Scanner.PreparedPage?
         if let cached = previous?.firstPage {
@@ -1610,7 +1620,7 @@ struct ScanView: View {
         }
         guard !Task.isCancelled, proposalKey == key else { return }
         let lines = preparedFirstPage?.text.compactMap { $0.topCandidates(1).first?.string } ?? []
-        let modelMetadata = await OnDeviceFilename.suggest(from: lines, previousFilename: previous?.filename)
+        let modelMetadata = await OnDeviceFilename.suggest(from: lines, previousFilename: previousName)
         guard !Task.isCancelled, proposalKey == key else { return }
         let metadata = if ManualNaming.kind(in: lines) != nil {
             ManualNaming.apply(to: modelMetadata, lines: lines)
@@ -1618,16 +1628,15 @@ struct ScanView: View {
             ReceiptNaming.apply(to: modelMetadata, lines: lines)
         }
         let suggested = SuggestedFilename.make(lines: lines, metadata: metadata, scanDate: firstPage.scannedAt)
-        if !state.filenameEdited || (previous != nil && state.filename == originalName &&
-                                     suggested != previous?.filename && modelMetadata != nil) {
-            state.filename = suggested
-            state.filenameEdited = false
-        }
         let folders = await Task.detached(priority: .userInitiated) {
             await DocumentFolders.discover(filename: suggested, subject: metadata?.subject)?
                 .suggestedFolders(filename: suggested, lines: lines, avoiding: previousFolder) ?? []
         }.value
         guard !Task.isCancelled, proposalKey == key else { return }
+        if previous != nil || !state.filenameEdited {
+            state.filename = suggested
+            state.filenameEdited = false
+        }
         if previous != nil || state.proposal == nil || (state.folderChoice != nil && !folders.contains { $0.url == state.folderChoice }) {
             state.folderChoice = folders.first?.url
         }
