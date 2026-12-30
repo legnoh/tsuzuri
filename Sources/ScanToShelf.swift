@@ -764,7 +764,7 @@ struct DocumentFolders {
         let first = ranked.first { $0.folder.url == preferred }?.folder ?? documents
         let relevant = ranked.filter { $0.score >= 12 }.map(\.folder)
         var seen: Set<URL> = []
-        return Array(([first] + relevant + [documents]).lazy
+        return Array(([first] + relevant + [documents])
             .filter { seen.insert($0.url.standardizedFileURL).inserted }.prefix(3))
     }
 
