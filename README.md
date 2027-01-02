@@ -36,13 +36,13 @@ Homebrewがスキャンに必要な `sane-backends` もインストールしま�
 | 領収書 | 日付、店名、領収総額。例は `20261224_A店(1360).pdf` |
 | 取扱説明書など | 読み取れた製品名や型番 |
 
-保存先は、iCloud Driveの「書類」配下のフォルダ階層と既存ファイル名を調べ、関連するフォルダを最大3件提示します。
+保存先は、iCloud Driveの「書類」と、Google Drive for desktopのFile ProviderでMacからアクセスできる「マイドライブ」のフォルダ階層・既存ファイル名を照合し、保存先を最大3件提示します。
 
 ## OCRとApple Intelligence
 
 macOSのVisionで文字を読み取り、圧縮したページ画像と検索用のテキストレイヤーをPDFに保存します。Apple Intelligenceは短評の生成やファイル名・保存先の提案を補助します。利用するにはシステム設定でApple Intelligenceを有効にし、オンデバイスモデルを利用できる状態にしてください。Apple Intelligenceが使えない場合も、スキャン、検索可能なPDFの作成、手動でのファイル名と保存先の指定は利用できます。
 
-モデルによる処理はMac内で行います。iCloud Driveに保存したPDFは、iCloudのファイル同期の対象になります。
+モデルによる処理はMac内で行います。iCloud DriveやGoogle Driveに保存したPDFは、各サービスのファイル同期の対象になります。
 
 ## 開発
 
